@@ -44,6 +44,44 @@ CONFIG_ACTIONS: tuple[ToolPermission, ...] = (
 # ---------------------------------------------------------------------------
 
 
+# Strip odd-length backslash (Bash) or caret (cmd.exe) line continuations while
+# leaving escaped pairs (``\\<newline>``, ``^^<newline>``) intact.
+_BACKSLASH_CONTINUATION_RE = re.compile(r"(?<!\\)((?:\\\\)*)\\\r?\n")
+_CARET_CONTINUATION_RE = re.compile(r"(?<!\^)((?:\^\^)*)\^\r?\n")
+# Collapse line breaks (and optional ``#`` comment lines) right after pipeline /
+# logical operators, but not after ``;``.
+_OP_NEWLINE_RE = re.compile(r"(\|\||&&|\|)(?:[ \t]*(?:#[^\r\n]*)?\r?\n)+")
+
+
+def _normalize_shell_command(command: str) -> str:
+    """Fold shell line continuations and operator newlines before rule matching."""
+    # Run operator-newline folding before backslash stripping so a trailing ``\``
+    # inside a ``# comment`` after ``|`` does not swallow the next line.
+    text = _OP_NEWLINE_RE.sub(r"\1 ", command)
+    text = _BACKSLASH_CONTINUATION_RE.sub(r"\1", text)
+    text = _CARET_CONTINUATION_RE.sub(r"\1", text)
+    return _OP_NEWLINE_RE.sub(r"\1 ", text)
+
+
+# Strip odd-length backslash (Bash) or caret (cmd.exe) line continuations while
+# leaving escaped pairs (``\\<newline>``, ``^^<newline>``) intact.
+_BACKSLASH_CONTINUATION_RE = re.compile(r"(?<!\\)((?:\\\\)*)\\\r?\n")
+_CARET_CONTINUATION_RE = re.compile(r"(?<!\^)((?:\^\^)*)\^\r?\n")
+# Collapse line breaks (and optional ``#`` comment lines) right after pipeline /
+# logical operators, but not after ``;``.
+_OP_NEWLINE_RE = re.compile(r"(\|\||&&|\|)(?:[ \t]*(?:#[^\r\n]*)?\r?\n)+")
+
+
+def _normalize_shell_command(command: str) -> str:
+    """Fold shell line continuations and operator newlines before rule matching."""
+    # Run operator-newline folding before backslash stripping so a trailing ``\``
+    # inside a ``# comment`` after ``|`` does not swallow the next line.
+    text = _OP_NEWLINE_RE.sub(r"\1 ", command)
+    text = _BACKSLASH_CONTINUATION_RE.sub(r"\1", text)
+    text = _CARET_CONTINUATION_RE.sub(r"\1", text)
+    return _OP_NEWLINE_RE.sub(r"\1 ", text)
+
+
 @dataclass(frozen=True, slots=True)
 class ShellRule:
     """One compiled shell ``deny`` or ``confirm`` rule."""
@@ -53,7 +91,7 @@ class ShellRule:
     compiled: re.Pattern[str]
 
     def matches(self, command: str) -> bool:
-        return self.compiled.search(command) is not None
+        return self.compiled.search(_normalize_shell_command(command)) is not None
 
 
 @dataclass(frozen=True, slots=True)
