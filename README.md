@@ -45,10 +45,8 @@ development.*
 
 ### Data directory
 
-All config and data live in `.on-harness/` at the repository root:
-
-- **Config:** `config.json`, `desktop.json`, `mcp.json`, `permissions.json`
-- **Data:** `memories/`, `skills/`, `sessions/`
+- **App data** (`<repo>/.on-harness/`): `config.json`, `desktop.json`, `mcp.json`, `permissions.json`, `memories/`, `skills/`, `sessions/`
+- **Project data** (`<project>/.on-harness/`): `memories/`, `skills/`
 
 ## Architecture
 
