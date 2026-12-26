@@ -6,6 +6,7 @@ import asyncio
 import json
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -535,7 +536,10 @@ def test_shell_normalization_degenerate_inputs_and_linear_perf() -> None:
         assert (time.perf_counter() - t0) < 1.0
 
 
-@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+@pytest.mark.skipif(
+    sys.platform == "win32" or shutil.which("bash") is None,
+    reason="POSIX bash test",
+)
 def test_shell_normalization_matches_real_bash_execution() -> None:
     for n in (1, 2, 3, 4):
         cmd = "printf %s a" + ("\\" * n) + "\necho b"
