@@ -367,16 +367,23 @@ class SessionOrchestrator:
 
         self.tools, self._tool_schemas, tool_schema_tokens = self._build_toolset()
 
+        self.reasoning_effort = EFFORT_DEFAULT
+        self.web_search_enabled = WEB_SEARCH_DEFAULT_ENABLED
+        self.sandbox_enabled = True
+
         if requested_agent and requested_agent in self._agent_profiles:
-            self._agent_name = requested_agent
+            if (
+                self._agent_profiles[requested_agent].approval is ApprovalMode.TRUST
+                and not self._sandbox_gate_state()[0]
+                and "confirm" in self._agent_profiles
+            ):
+                self._agent_name = "confirm"
+            else:
+                self._agent_name = requested_agent
         elif "confirm" in self._agent_profiles:
             self._agent_name = "confirm"
         else:
             self._agent_name = next(iter(self._agent_profiles))
-
-        self.reasoning_effort = EFFORT_DEFAULT
-        self.web_search_enabled = WEB_SEARCH_DEFAULT_ENABLED
-        self.sandbox_enabled = True
         # In-memory exact (tool_name, target) approvals for this session only.
         self.session_allows: set[tuple[str, str]] = set()
 
@@ -922,11 +929,26 @@ class SessionOrchestrator:
             self._emit_notice(note)
             return result
 
+    def _sandbox_gate_state(self) -> tuple[bool, str]:
+        """Return ``(active, reason)`` for whether the shell sandbox enforces writes."""
+        sb = sandbox_status()
+        if sb.enabled and self.sandbox_enabled:
+            return True, ""
+        if not self.sandbox_enabled:
+            return False, "disabled for this session"
+        return False, sb.reason or "unavailable on this host"
+
     def switch_agent(self, name: str) -> None:
         """Switch the active profile; every built-in agent shares one template."""
         if name not in self._agent_profiles:
             available = ", ".join(self._agent_profiles)
             raise ValueError(f"unknown agent '{name}'; available: {available}")
+        if self._agent_profiles[name].approval is ApprovalMode.TRUST:
+            active, reason = self._sandbox_gate_state()
+            if not active:
+                raise ValueError(
+                    f"cannot switch to '{name}' mode without an active shell sandbox ({reason})"
+                )
         self._agent_name = name
 
     def set_reasoning_effort(self, effort: str) -> None:
@@ -952,6 +974,13 @@ class SessionOrchestrator:
         if not isinstance(enabled, bool):
             raise ValueError("enabled must be a boolean")
         self.sandbox_enabled = enabled
+        if (
+            not enabled
+            and self._agent.approval is ApprovalMode.TRUST
+            and "confirm" in self._agent_profiles
+        ):
+            self._agent_name = "confirm"
+            self._emit_notice("Switched to confirm mode because shell sandbox was turned off.")
 
     def set_connection(
         self,

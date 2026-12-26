@@ -573,6 +573,170 @@ def test_shell_normalization_matches_real_bash_execution() -> None:
         assert raw_out == norm_out == "hi\n"
 
 
+def test_inactive_sandbox_gates_trust_shell_and_disables_session_allow(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    rules = default_shell_rules()
+    allow_key = session_allow_key(SHELL_TOOL, {"command": "pytest -q"}, ws)
+    assert allow_key is not None
+
+    # In trust mode without an active sandbox, shell asks instead of auto-running.
+    trust_unsandboxed = decide_permission(
+        SHELL_TOOL,
+        {"command": "pytest -q"},
+        workspace=ws,
+        mode=ApprovalMode.TRUST,
+        shell_rules=rules,
+        session_allows={allow_key},
+        sandbox_active=False,
+        sandbox_reason="MXC not installed",
+    )
+    assert trust_unsandboxed.result is ToolPermission.CONFIRM
+    assert trust_unsandboxed.stage == "sandbox_gate"
+    assert trust_unsandboxed.rule_id == "sandbox.inactive_confirm"
+    assert trust_unsandboxed.memorizable is False
+    assert "MXC not installed" in trust_unsandboxed.reason
+
+    # In confirm mode without an active sandbox, shell warns and is not memorizable.
+    confirm_unsandboxed = decide_permission(
+        SHELL_TOOL,
+        {"command": "pytest -q"},
+        workspace=ws,
+        mode=ApprovalMode.CONFIRM,
+        shell_rules=rules,
+        session_allows={allow_key},
+        sandbox_active=False,
+        sandbox_reason="disabled for this session",
+    )
+    assert confirm_unsandboxed.result is ToolPermission.CONFIRM
+    assert confirm_unsandboxed.rule_id == "default.shell_unsandboxed"
+    assert confirm_unsandboxed.memorizable is False
+    assert "disabled for this session" in confirm_unsandboxed.reason
+
+    # Deny rules still beat sandbox gating.
+    denied = decide_permission(
+        SHELL_TOOL,
+        {"command": "rm -rf /"},
+        workspace=ws,
+        mode=ApprovalMode.TRUST,
+        shell_rules=rules,
+        sandbox_active=False,
+        sandbox_reason="unavailable",
+    )
+    assert denied.result is ToolPermission.DENY
+    assert denied.rule_id == "shell.deny"
+
+    # Shell confirm rules still report as rule hits and remain non-memorizable.
+    confirm_rule = decide_permission(
+        SHELL_TOOL,
+        {"command": "rm foo.txt"},
+        workspace=ws,
+        mode=ApprovalMode.TRUST,
+        shell_rules=rules,
+        sandbox_active=False,
+        sandbox_reason="unavailable",
+    )
+    assert confirm_rule.result is ToolPermission.CONFIRM
+    assert confirm_rule.rule_id == "shell.confirm"
+    assert confirm_rule.memorizable is False
+
+    # Non-shell tools and plan mode are unaffected by shell sandbox state.
+    inside = ws / "a.py"
+    inside.write_text("print(1)\n", encoding="utf-8")
+    for tool, args in (
+        (READ_TOOL, {"path": str(inside)}),
+        (WRITE_TOOL, {"path": str(inside), "content": "x"}),
+        (MCP_CALL_TOOL, {"server": "docs", "tool": "search"}),
+    ):
+        dec = decide_permission(
+            tool,
+            args,
+            workspace=ws,
+            mode=ApprovalMode.TRUST,
+            sandbox_active=False,
+            sandbox_reason="unavailable",
+        )
+        assert dec.result is ToolPermission.ALLOW
+
+    plan_shell = decide_permission(
+        SHELL_TOOL,
+        {"command": "pytest -q"},
+        workspace=ws,
+        mode=ApprovalMode.PLAN,
+        sandbox_active=False,
+        sandbox_reason="unavailable",
+    )
+    assert plan_shell.result is ToolPermission.DENY
+    assert plan_shell.rule_id == "mode.plan_readonly"
+
+
+async def test_authorize_tool_call_unsandboxed_never_memorizes_or_reuses_allow(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from on_core._internal.loop import tool_dispatch
+    from on_core._internal.primitives.sandbox import SandboxStatus
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    allow_key = session_allow_key(SHELL_TOOL, {"command": "echo hi"}, ws)
+    assert allow_key is not None
+
+    class FakeSession:
+        def __init__(self, mode: ApprovalMode, sandbox_enabled: bool) -> None:
+            self.workspace = ws.resolve()
+            self.approval_mode = mode
+            self.web_search_enabled = True
+            self.sandbox_enabled = sandbox_enabled
+            self.session_allows: set[tuple[str, str]] = set()
+            self.confirm_lock = asyncio.Lock()
+            self.on_session_allow = self.session_allows.add
+
+        def shell_rules(self):
+            return ()
+
+    seen: list[tuple[str, str, str, bool]] = []
+
+    async def on_confirm_request(name, args, reason, stage, rule_id, memorizable):
+        seen.append((reason, stage, rule_id, memorizable))
+        return "allow_session"
+
+    bridge = make_session_bridge(on_confirm_request=on_confirm_request)
+
+    # 1. Confirm mode with sandbox disabled: cannot memorize "allow_session".
+    monkeypatch.setattr(
+        tool_dispatch,
+        "sandbox_status",
+        lambda: SandboxStatus(enabled=True, backend="seatbelt"),
+    )
+    s_confirm = FakeSession(ApprovalMode.CONFIRM, sandbox_enabled=False)
+    res = await authorize_tool_call(
+        SHELL_TOOL, "shell", {"command": "echo hi"}, session=s_confirm, bridge=bridge
+    )
+    assert res is None
+    assert s_confirm.session_allows == set()
+    assert seen[-1][2] == "default.shell_unsandboxed"
+    assert seen[-1][3] is False
+    assert "disabled for this session" in seen[-1][0]
+
+    # 2. Pre-existing session allow is ignored when host sandbox becomes unavailable.
+    monkeypatch.setattr(
+        tool_dispatch,
+        "sandbox_status",
+        lambda: SandboxStatus(enabled=False, reason="MXC not installed", installable=True),
+    )
+    s_trust = FakeSession(ApprovalMode.TRUST, sandbox_enabled=True)
+    s_trust.session_allows.add(allow_key)
+    res2 = await authorize_tool_call(
+        SHELL_TOOL, "shell", {"command": "echo hi"}, session=s_trust, bridge=bridge
+    )
+    assert res2 is None
+    assert seen[-1][1] == "sandbox_gate"
+    assert seen[-1][2] == "sandbox.inactive_confirm"
+    assert seen[-1][3] is False
+    assert "MXC not installed" in seen[-1][0]
+
+
 def test_session_allow_key_scopes_exec_and_skips_file_writes(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     ws.mkdir()
@@ -611,7 +775,19 @@ def test_session_allow_key_scopes_exec_and_skips_file_writes(tmp_path: Path) -> 
     assert session_allow_key(MCP_CALL_TOOL, {"server": "docs", "tool": "search"}, ws) is None
 
 
-async def test_authorize_tool_call_serializes_parallel_session_allow(tmp_path: Path) -> None:
+async def test_authorize_tool_call_serializes_parallel_session_allow(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from on_core._internal.loop import tool_dispatch
+    from on_core._internal.primitives.sandbox import SandboxStatus
+
+    monkeypatch.setattr(
+        tool_dispatch,
+        "sandbox_status",
+        lambda: SandboxStatus(enabled=True, backend="seatbelt"),
+    )
+
     ws = tmp_path / "ws"
     ws.mkdir()
     prompts: list[tuple[str, bool]] = []
@@ -621,6 +797,7 @@ async def test_authorize_tool_call_serializes_parallel_session_allow(tmp_path: P
             self.workspace = ws.resolve()
             self.approval_mode = ApprovalMode.CONFIRM
             self.web_search_enabled = True
+            self.sandbox_enabled = True
             self.session_allows: set[tuple[str, str]] = set()
             self.confirm_lock = asyncio.Lock()
             self.on_session_allow = self.session_allows.add

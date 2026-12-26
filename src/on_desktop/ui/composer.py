@@ -307,6 +307,17 @@ def _framed_slice(
     )
 
 
+def _mode_lock_hint(name: str, sb: _SandboxDisplay) -> str | None:
+    """Return the lock hint for a mode unavailable under the current sandbox state."""
+    if name != "trust" or sb.on:
+        return None
+    if sb.available:
+        return "Requires shell sandbox · turn on below"
+    if sb.installable:
+        return "Requires shell sandbox · install MXC below"
+    return "Requires shell sandbox · unavailable"
+
+
 @ft.component
 def _ModeMenu(
     palette: Palette,
@@ -338,7 +349,9 @@ def _ModeMenu(
 
     def mode_item(idx: int, name: str) -> ft.PopupMenuItem:
         active = name == agent_name
-        row_hovered = hovered_agent == name
+        lock_hint = _mode_lock_hint(name, sb)
+        mode_locked = lock_hint is not None
+        row_hovered = (not mode_locked) and hovered_agent == name
         is_first = idx == 0
         is_last = idx == len(agent_names) - 1
 
@@ -349,23 +362,47 @@ def _ModeMenu(
             elif hovered_agent == n:
                 set_hovered_agent("")
 
+        muted_fg = ft.Colors.with_opacity(0.45, palette.text_tertiary)
         row_bg = (
-            palette.accent_soft if active else (palette.surface_hover if row_hovered else popup_bg)
+            popup_bg
+            if mode_locked
+            else (
+                palette.accent_soft
+                if active
+                else (palette.surface_hover if row_hovered else popup_bg)
+            )
         )
         icon_color = (
-            palette.accent if active else (palette.text if row_hovered else palette.text_secondary)
+            muted_fg
+            if mode_locked
+            else (
+                palette.accent
+                if active
+                else (palette.text if row_hovered else palette.text_secondary)
+            )
         )
         parts = _AGENT_HINTS.get(name)
         label_controls: list[ft.Control] = [
             ft.Text(
                 name.title(),
                 size=palette.fs(13),
-                color=palette.accent if active else palette.text,
+                color=muted_fg if mode_locked else (palette.accent if active else palette.text),
                 weight=ft.FontWeight.W_600,
                 style=ft.TextStyle(letter_spacing=-0.1),
             )
         ]
-        if parts:
+        if lock_hint is not None:
+            label_controls.append(
+                ft.Text(
+                    lock_hint,
+                    size=palette.fs(10.5),
+                    weight=ft.FontWeight.W_400,
+                    color=ft.Colors.with_opacity(0.65, palette.text_tertiary),
+                    max_lines=1,
+                    overflow=ft.TextOverflow.ELLIPSIS,
+                )
+            )
+        elif parts:
             col_widths = (round(114 * palette.font_scale), None)
             part_controls: list[ft.Control] = []
             for part_idx, ((text, tone), col_w) in enumerate(zip(parts, col_widths, strict=True)):
@@ -406,10 +443,12 @@ def _ModeMenu(
                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
             )
         ]
-        if active:
+        if mode_locked:
+            row_controls.append(ft.Icon(ft.Icons.LOCK_OUTLINE_ROUNDED, size=14, color=muted_fg))
+        elif active:
             row_controls.append(ft.Icon(ft.Icons.CHECK_ROUNDED, size=15, color=palette.accent))
 
-        item_height = 54 if parts else 40
+        item_height = 54 if (parts or lock_hint) else 40
         row_radius = (
             ft.BorderRadius.only(
                 top_left=8 if is_first else 0,
@@ -437,7 +476,7 @@ def _ModeMenu(
             border_radius=row_radius,
             alignment=ft.Alignment.CENTER_LEFT,
             animate=HOVER_ANIM,
-            on_hover=on_row_hover,
+            on_hover=(None if mode_locked else on_row_hover),
             content=ft.Row(
                 row_controls,
                 spacing=8,
@@ -478,6 +517,8 @@ def _ModeMenu(
             key=f"agent-menu-item-{name}",
             height=total_height,
             padding=0,
+            disabled=mode_locked,
+            tooltip=lock_hint,
             content=_framed_slice(
                 card_slice,
                 width=menu_width,
@@ -486,7 +527,7 @@ def _ModeMenu(
                 top=is_first,
                 inner_pad_top=_MENU_FRAME_PAD if is_first else 0,
             ),
-            on_click=lambda _e, n=name: (clear_hover(), on_agent(n)),
+            on_click=None if mode_locked else (lambda _e, n=name: (clear_hover(), on_agent(n))),
         )
 
     # --- Sandbox footer bar integrated into the bottom of the outer frame ---

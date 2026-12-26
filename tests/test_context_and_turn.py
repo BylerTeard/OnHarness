@@ -370,10 +370,17 @@ async def test_mutating_tools_stay_serial_when_emitted_together(tmp_path: Path) 
 
 async def test_shell_parallel_opt_in_runs_concurrently_and_default_stays_serial(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from dataclasses import replace
 
     from on_core._internal.actions.tools.shell.shell import SHELL_TOOL
+    from on_core._internal.loop import session_orchestrator, tool_dispatch
+    from on_core._internal.primitives.sandbox import SandboxStatus
+
+    active_sb = lambda: SandboxStatus(enabled=True, backend="seatbelt")  # noqa: E731
+    monkeypatch.setattr(session_orchestrator, "sandbox_status", active_sb)
+    monkeypatch.setattr(tool_dispatch, "sandbox_status", active_sb)
 
     ws = tmp_path / "ws"
     ws.mkdir()
@@ -842,8 +849,16 @@ async def test_subagent_runs_isolated_child_and_rolls_cache_usage_to_parent(tmp_
 
 async def test_system_prompt_stays_frozen_after_start_and_agent_switch(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import copy
+
+    from on_core._internal.loop import session_orchestrator, tool_dispatch
+    from on_core._internal.primitives.sandbox import SandboxStatus
+
+    active_sb = lambda: SandboxStatus(enabled=True, backend="seatbelt")  # noqa: E731
+    monkeypatch.setattr(session_orchestrator, "sandbox_status", active_sb)
+    monkeypatch.setattr(tool_dispatch, "sandbox_status", active_sb)
 
     ws = tmp_path / "ws"
     ws.mkdir()

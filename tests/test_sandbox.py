@@ -641,6 +641,157 @@ async def test_engine_status_exposes_sandbox_and_shell_passes_workspace(
             await session.close()
 
 
+async def test_trust_mode_requires_active_shell_sandbox(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from on_core import events
+    from on_core._internal.actions.tools.shell.shell import SHELL_TOOL
+    from on_core._internal.loop import session_orchestrator, tool_dispatch
+    from on_core._internal.state.types import ToolPermission
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    # 1. Host sandbox unavailable: cannot switch to trust; shell asks without memorizing.
+    down = _sandbox.SandboxStatus(enabled=False, reason="MXC not installed", installable=True)
+    up = _sandbox.SandboxStatus(enabled=True, backend="mxc")
+    monkeypatch.setattr(session_orchestrator, "sandbox_status", lambda: down)
+    monkeypatch.setattr(tool_dispatch, "sandbox_status", lambda: down)
+
+    async with Engine(data_dir=tmp_path / "data_down") as engine:
+        engine.save_connection(views.ConnectionInput(name="c", api_key="k", default_model="m"))
+        session = engine.create_session(ws)
+        seen_events: list[events.SessionEvent] = []
+        await session.start(on_event=seen_events.append)
+        try:
+            assert session.snapshot().agent_name == "confirm"
+            with pytest.raises(ValueError, match="shell sandbox"):
+                session.switch_agent("trust")
+            # Turning sandbox off while already in confirm/plan emits no fallback notice.
+            session.set_sandbox_enabled(False)
+            assert not any(
+                isinstance(e, events.NoticeSessionEvent) and "confirm mode" in e.text
+                for e in seen_events
+            )
+            session.set_sandbox_enabled(True)
+            session.switch_agent("plan")
+            session.set_sandbox_enabled(False)
+            assert not any(
+                isinstance(e, events.NoticeSessionEvent) and "confirm mode" in e.text
+                for e in seen_events
+            )
+            session.switch_agent("confirm")
+            dec = tool_dispatch._decide_current_permission(
+                session._session_orchestrator,
+                SHELL_TOOL,
+                {"command": "pytest -q"},
+            )
+            assert dec.result is ToolPermission.CONFIRM
+            assert dec.memorizable is False
+            assert "disabled for this session" in dec.reason
+            session.set_sandbox_enabled(True)
+            dec_unavail = tool_dispatch._decide_current_permission(
+                session._session_orchestrator,
+                SHELL_TOOL,
+                {"command": "pytest -q"},
+            )
+            assert dec_unavail.result is ToolPermission.CONFIRM
+            assert dec_unavail.memorizable is False
+            assert "MXC not installed" in dec_unavail.reason
+        finally:
+            await session.close()
+
+    # 2. Host sandbox available: trust allowed; disabling sandbox auto-reverts & notifies.
+    monkeypatch.setattr(session_orchestrator, "sandbox_status", lambda: up)
+    monkeypatch.setattr(tool_dispatch, "sandbox_status", lambda: up)
+
+    async with Engine(data_dir=tmp_path / "data_up") as engine:
+        engine.save_connection(views.ConnectionInput(name="c", api_key="k", default_model="m"))
+        session = engine.create_session(ws)
+        seen_events_up: list[events.SessionEvent] = []
+        await session.start(on_event=seen_events_up.append)
+        try:
+            session.switch_agent("trust")
+            assert session.snapshot().agent_name == "trust"
+            # Disabling sandbox falls back from trust -> confirm and emits a notice.
+            session.set_sandbox_enabled(False)
+            assert session.snapshot().sandbox_enabled is False
+            assert session.snapshot().agent_name == "confirm"
+            assert any(
+                isinstance(e, events.NoticeSessionEvent)
+                and "confirm mode" in e.text
+                and "sandbox" in e.text
+                for e in seen_events_up
+            )
+            with pytest.raises(ValueError, match="disabled"):
+                session.switch_agent("trust")
+            # Re-enabling unlocks trust again.
+            session.set_sandbox_enabled(True)
+            session.switch_agent("trust")
+            assert session.snapshot().agent_name == "trust"
+            # Persist this trust session to verify restore fallback when sandbox disappears.
+            engine.save_session(session)
+            # If host sandbox later disappears mid-session, tool dispatch still gates shell.
+            monkeypatch.setattr(tool_dispatch, "sandbox_status", lambda: down)
+            dec = tool_dispatch._decide_current_permission(
+                session._session_orchestrator,
+                SHELL_TOOL,
+                {"command": "pytest -q"},
+            )
+            assert dec.result is ToolPermission.CONFIRM
+            assert dec.stage == "sandbox_gate"
+            assert dec.memorizable is False
+        finally:
+            await session.close()
+
+    # 3. Restoring a persisted trust session when host sandbox is down falls back to confirm.
+    monkeypatch.setattr(session_orchestrator, "sandbox_status", lambda: down)
+    monkeypatch.setattr(tool_dispatch, "sandbox_status", lambda: down)
+
+    async with Engine(data_dir=tmp_path / "data_up") as engine:
+        restored = engine.restore_sessions()
+        assert len(restored.sessions) == 1
+        restored_session = restored.sessions[0].session
+        assert restored_session.snapshot().agent_name == "confirm"
+        await restored_session.close()
+
+
+async def test_trust_mode_blocked_by_real_sandbox_off_env_var(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from on_core._internal.actions.tools.shell.shell import SHELL_TOOL
+    from on_core._internal.loop import tool_dispatch
+    from on_core._internal.state.types import ToolPermission
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.setenv(_sandbox.SANDBOX_ENV_VAR, "off")
+    _sandbox.clear_sandbox_cache()
+    try:
+        assert _sandbox.sandbox_status().enabled is False
+        async with Engine(data_dir=tmp_path / "data_env_off") as engine:
+            engine.save_connection(views.ConnectionInput(name="c", api_key="k", default_model="m"))
+            session = engine.create_session(ws)
+            await session.start()
+            try:
+                with pytest.raises(ValueError, match=_sandbox.SANDBOX_ENV_VAR):
+                    session.switch_agent("trust")
+                dec = tool_dispatch._decide_current_permission(
+                    session._session_orchestrator,
+                    SHELL_TOOL,
+                    {"command": "echo hi"},
+                )
+                assert dec.result is ToolPermission.CONFIRM
+                assert dec.memorizable is False
+                assert _sandbox.SANDBOX_ENV_VAR in dec.reason
+            finally:
+                await session.close()
+    finally:
+        _sandbox.clear_sandbox_cache()
+
+
 def _require_real_sandbox(expected_platform: str, expected_backend: str) -> None:
     """Ensure CI fails loudly when a real host sandbox is required, or skip locally."""
     status = _sandbox.sandbox_status()

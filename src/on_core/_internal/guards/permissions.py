@@ -410,6 +410,8 @@ def decide_permission(
     session_allows: frozenset[tuple[str, str]] | set[tuple[str, str]] = frozenset(),
     web_search_enabled: bool = True,
     workspace_is_resolved: bool = False,
+    sandbox_active: bool = True,
+    sandbox_reason: str = "",
 ) -> PermissionDecision:
     """Evaluate one tool call through the 6-step permission pipeline."""
     # Step 1: feature gate (web tools require web_search_enabled).
@@ -482,8 +484,13 @@ def decide_permission(
             )
 
     # Step 5: in-memory session allow for exact (tool_name, target).
+    # Never let a previously memorized shell allow run silently without a sandbox.
     allow_key = session_allow_key(tool, args, workspace)
-    if allow_key is not None and allow_key in session_allows:
+    if (
+        allow_key is not None
+        and allow_key in session_allows
+        and (tool.name != "shell" or sandbox_active)
+    ):
         return PermissionDecision(
             ToolPermission.ALLOW,
             "allowed for this session",
@@ -498,6 +505,24 @@ def decide_permission(
             ToolPermission.ALLOW,
             "read-only tool",
             "default.read",
+            stage="mode_default",
+            memorizable=False,
+        )
+
+    if tool.name == "shell" and not sandbox_active:
+        detail = sandbox_reason or "disabled"
+        if mode is ApprovalMode.TRUST:
+            return PermissionDecision(
+                ToolPermission.CONFIRM,
+                f"shell sandbox is inactive ({detail}); confirm before running unsandboxed",
+                "sandbox.inactive_confirm",
+                stage="sandbox_gate",
+                memorizable=False,
+            )
+        return PermissionDecision(
+            ToolPermission.CONFIRM,
+            f"shell command requires confirmation (no sandbox: {detail})",
+            "default.shell_unsandboxed",
             stage="mode_default",
             memorizable=False,
         )

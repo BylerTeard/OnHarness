@@ -1517,7 +1517,11 @@ class DesktopHost:
         view = self.session.snapshot()
         if name not in view.agent_names:
             return
-        self.session.switch_agent(name)
+        try:
+            self.session.switch_agent(name)
+        except ValueError:
+            self._refresh()
+            return
         self._save_setting_change(self.active)
         self._refresh()
 
@@ -1544,11 +1548,15 @@ class DesktopHost:
     def set_sandbox(self, enabled: bool) -> None:
         if self._closing or self._active_id not in self._entries:
             return
+        prev_agent = self.session.snapshot().agent_name
         try:
             self.session.set_sandbox_enabled(bool(enabled))
         except ValueError:
             return
-        self._push(sandbox_enabled=bool(enabled))
+        view = self.session.snapshot()
+        if view.agent_name != prev_agent:
+            self._save_setting_change(self.active)
+        self._push(sandbox_enabled=view.sandbox_enabled, agent_name=view.agent_name)
 
     async def install_sandbox(
         self,

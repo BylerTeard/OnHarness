@@ -445,7 +445,7 @@ class Session:
           ask via ``on_confirm`` (denied when unbound).
         - ``"trust"``: all tools run without prompting; outside-workspace file
           writes remain denied and ``permissions.json`` shell ``deny``/``confirm``
-          rules still apply.
+          rules still apply. Requires an active OS shell sandbox.
 
         Args:
             agent_name: Mode name (built-ins: ``"plan"``, ``"confirm"``,
@@ -453,7 +453,8 @@ class Session:
 
         Raises:
             RuntimeError: If the session is closed.
-            ValueError: If ``agent_name`` is unknown.
+            ValueError: If ``agent_name`` is unknown, or ``"trust"`` is
+                requested while the shell sandbox is disabled/unavailable.
         """
         self._require_mutable()
         self._session_orchestrator.switch_agent(agent_name)
@@ -492,8 +493,9 @@ class Session:
     def set_sandbox_enabled(self, enabled: bool) -> None:
         """Toggle the OS shell sandbox for this session (when available on the host).
 
-        Allowed while busy; takes effect on the next shell command. No-op on
-        hosts without an available sandbox backend.
+        Allowed while busy; takes effect on the next shell command. Turning the
+        sandbox off while in ``"trust"`` automatically falls back to
+        ``"confirm"``. No-op on hosts without an available sandbox backend.
 
         Raises:
             RuntimeError: If the session is closed.

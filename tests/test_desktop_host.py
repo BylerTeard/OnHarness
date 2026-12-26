@@ -664,3 +664,94 @@ def test_fixed_platform_typography_and_legacy_font_family_ignored() -> None:
     assert theme.text_theme.body_medium is not None
     assert theme.text_theme.body_medium.font_family == UI_FONT
     assert theme.text_theme.body_medium.font_family_fallback == UI_FONT_FALLBACK
+
+
+async def test_desktop_host_trust_mode_gated_by_sandbox(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from on_core._internal.loop import session_orchestrator
+    from on_core._internal.primitives.sandbox import SandboxStatus
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    root = tmp_path / "desktop"
+
+    monkeypatch.setattr(
+        session_orchestrator,
+        "sandbox_status",
+        lambda: SandboxStatus(enabled=False, reason="MXC not installed", installable=True),
+    )
+
+    async with Engine(root) as engine:
+        engine.save_connection(views.ConnectionInput(name="c", api_key="k", default_model="m"))
+        host = DesktopHost(
+            FakePage(),  # type: ignore[arg-type]
+            engine,
+            DesktopConfig(),
+            root / "desktop.json",
+            fallback_workspace=ws,
+        )
+        try:
+            await host.mount()
+            await host._open_session(ws)
+            host.active.draft = False
+            host.active.title = "Saved"
+            host.set_agent("trust")
+            assert host.session.snapshot().agent_name == "confirm"
+            assert host._snapshot().agent_name == "confirm"
+            assert not (root / "sessions").exists()
+
+            # Once sandbox becomes available, trust is selectable and persisted.
+            monkeypatch.setattr(
+                session_orchestrator,
+                "sandbox_status",
+                lambda: SandboxStatus(enabled=True, backend="mxc"),
+            )
+            host.set_agent("trust")
+            assert host.session.snapshot().agent_name == "trust"
+            assert (root / "sessions").exists()
+            # Disabling sandbox reverts to confirm and persists the downgrade.
+            host.set_sandbox(False)
+            assert host.session.snapshot().sandbox_enabled is False
+            assert host.session.snapshot().agent_name == "confirm"
+            snap = host._snapshot()
+            assert snap.sandbox_enabled is False
+            assert snap.agent_name == "confirm"
+        finally:
+            await host._shutdown()
+
+    # Reopening with an active sandbox confirms the downgrade to confirm was persisted.
+    async with Engine(root) as engine:
+        restored = engine.restore_sessions()
+        assert len(restored.sessions) == 1
+        assert restored.sessions[0].session.snapshot().agent_name == "confirm"
+        await restored.sessions[0].session.close()
+
+
+def test_mode_lock_hint_all_sandbox_states() -> None:
+    from on_core._internal.primitives.sandbox import SandboxStatus
+    from on_desktop.ui.composer import _describe_sandbox, _mode_lock_hint
+    from on_desktop.ui.theme import build_palette
+
+    palette = build_palette("dark")
+    sb_on = _describe_sandbox(palette, SandboxStatus(enabled=True, backend="mxc"), True)
+    sb_off = _describe_sandbox(palette, SandboxStatus(enabled=True, backend="mxc"), False)
+    sb_installable = _describe_sandbox(
+        palette,
+        SandboxStatus(enabled=False, reason="not installed", installable=True),
+        True,
+    )
+    sb_unavail = _describe_sandbox(
+        palette,
+        SandboxStatus(enabled=False, reason="unsupported", installable=False),
+        True,
+    )
+
+    assert _mode_lock_hint("trust", sb_on) is None
+    assert _mode_lock_hint("trust", sb_off) == "Requires shell sandbox · turn on below"
+    assert _mode_lock_hint("trust", sb_installable) == "Requires shell sandbox · install MXC below"
+    assert _mode_lock_hint("trust", sb_unavail) == "Requires shell sandbox · unavailable"
+    for sb in (sb_on, sb_off, sb_installable, sb_unavail):
+        assert _mode_lock_hint("confirm", sb) is None
+        assert _mode_lock_hint("plan", sb) is None

@@ -26,6 +26,7 @@ from ..guards.permissions import (
     session_allow_key,
 )
 from ..input.messages import Messages, append_tool_result
+from ..primitives.sandbox import sandbox_status
 from ..state.constants import PARALLEL_TOOL_MAX
 from ..state.types import ToolCall, ToolPermission
 from . import session_store as store
@@ -46,6 +47,14 @@ def _decide_current_permission(
     tool_args: Mapping[str, object],
 ) -> PermissionDecision:
     """Single loop-side evaluation path used before and inside confirm_lock."""
+    sb = sandbox_status()
+    sandbox_active = bool(sb.enabled and session.sandbox_enabled)
+    if sandbox_active:
+        sandbox_reason = ""
+    elif not session.sandbox_enabled:
+        sandbox_reason = "disabled for this session"
+    else:
+        sandbox_reason = sb.reason or "unavailable on this host"
     return decide_permission(
         tool,
         tool_args,
@@ -55,6 +64,8 @@ def _decide_current_permission(
         session_allows=session.session_allows,
         web_search_enabled=session.web_search_enabled,
         workspace_is_resolved=True,
+        sandbox_active=sandbox_active,
+        sandbox_reason=sandbox_reason,
     )
 
 
