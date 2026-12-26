@@ -20,6 +20,36 @@ development.*
   <img src="docs/assets/home.png" alt="onHarness desktop app" width="860">
 </p>
 
+## Getting started
+
+**Prerequisite:** Python 3.11+
+
+1. **Install dependencies**
+
+   ```bash
+   python -m pip install -r requirements.txt
+   ```
+
+2. **Launch the app**
+
+   ```bash
+   python src/main.py
+   ```
+
+3. **Configure on first run**
+
+   - **Connection:** Open **Settings → Connection** and add a provider
+     (OpenCode, DeepSeek, OpenAI, or any OpenAI-compatible endpoint).
+   - **Permissions** *(optional)*: Customize shell rules and the OS sandbox in
+     **Settings → Permissions** (or edit `permissions.json`).
+
+### Data directory
+
+All config and data live in `.on-harness/` at the repository root:
+
+- **Config:** `config.json`, `desktop.json`, `mcp.json`, `permissions.json`
+- **Data:** `memories/`, `skills/`, `sessions/`
+
 ## Architecture
 
 ```text
@@ -81,24 +111,6 @@ for details.
 - **MCP & web access.** External MCP servers and opt-in web search/fetch.
 - **Desktop UI & persistence.** Multi-conversation desktop app with streaming
   transcript, settings, and atomic JSON session persistence.
-
-## Getting started
-
-Requires Python 3.11+.
-
-```bash
-python -m pip install -r requirements.txt
-python src/main.py
-```
-
-On first launch, open **Settings → Connection** to add a provider connection
-(OpenCode, DeepSeek, OpenAI, or any OpenAI-compatible endpoint). Shell command
-rules can be inspected and customized in **Settings → Permissions** or directly
-in `permissions.json`.
-
-Runtime data lives in `.on-harness/` (or the platform user directory in
-packaged builds): `config.json`, `desktop.json`, `mcp.json`, `permissions.json`,
-`memories/`, `skills/`, and `sessions/`.
 
 ## License
 
