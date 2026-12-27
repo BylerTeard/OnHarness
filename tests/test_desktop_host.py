@@ -12,7 +12,7 @@ pytest.importorskip("flet")
 
 import flet as ft  # noqa: E402
 
-from on_core import Engine, views  # noqa: E402
+from on_core import Engine, events, views  # noqa: E402
 from on_desktop.config import DesktopConfig  # noqa: E402
 from on_desktop.host import DesktopHost  # noqa: E402
 
@@ -81,6 +81,58 @@ async def test_desktop_host_respects_persist_flag(tmp_path: Path) -> None:
             await host._open_session(ws)
             host._save_entry(host.active)
             assert not (fallback_root / "sessions").exists()
+        finally:
+            await host._shutdown()
+
+
+@pytest.mark.parametrize(("name", "call_id"), [("read", None), ("subagent", "shared")])
+async def test_concurrent_tool_progress_and_saved_results(
+    tmp_path: Path, name: str, call_id: str | None
+) -> None:
+    from on_desktop.state.transcript import AssistantItem, ToolGroup
+    from on_desktop.state.transcript_codec import decode_transcript, encode_transcript
+
+    async with Engine() as engine:
+        host = DesktopHost(
+            FakePage(),  # type: ignore[arg-type]
+            engine,
+            DesktopConfig(),
+            tmp_path / "desktop.json",
+            fallback_workspace=tmp_path,
+        )
+        try:
+            await host.mount()
+            await host._open_session(tmp_path)
+            entry = host.active
+
+            def running() -> int:
+                activity = host._activity_snapshot(entry)
+                if name == "subagent":
+                    return activity.agents_running
+                return len(activity.running_tools)
+
+            host._on_event(entry, events.TurnStartedSessionEvent(("run both",)))
+            for key in ("first", "second"):
+                host._on_event(
+                    entry, events.ToolCallSessionEvent(name, {"path": key}, call_id, key)
+                )
+            assert running() == 2
+            # A parse failure emits only a result. It must not finish another call.
+            host._on_event(entry, events.ToolResultSessionEvent(name, "error", call_id, "other"))
+            assert running() == 2
+            host._on_event(entry, events.ToolResultSessionEvent(name, "beta", call_id, "second"))
+            assert running() == 1
+            host._on_event(entry, events.ToolResultSessionEvent(name, "alpha", call_id, "first"))
+            assert running() == 0
+            host._on_event(entry, events.TurnFinishedSessionEvent(False, None))
+
+            saved = decode_transcript(encode_transcript(entry.transcript))
+            turn = saved.items[-1]
+            assert isinstance(turn, AssistantItem)
+            group = turn.body[0]
+            assert isinstance(group, ToolGroup)
+            assert [call.id for call in group.calls] == [call_id or ""] * 2
+            assert [call.output for call in group.calls] == ["alpha", "beta"]
         finally:
             await host._shutdown()
 

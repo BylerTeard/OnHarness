@@ -111,10 +111,14 @@ async def test_turn_emits_typed_events_and_deep_copies_tool_args(tmp_path: Path)
     assert usage_events[-1].usage.total_cached_tokens == 150
 
 
-async def test_multiple_none_id_tool_calls_each_get_matching_result(tmp_path: Path) -> None:
+@pytest.mark.parametrize("call_id", [None, "", "shared"])
+async def test_parallel_reads_correlate_results_in_completion_order(
+    tmp_path: Path, call_id: str | None
+) -> None:
     ws = tmp_path / "ws"
     ws.mkdir()
-    (ws / "a.txt").write_text("alpha", encoding="utf-8")
+    first = ws / "a.txt"
+    first.write_text("alpha", encoding="utf-8")
     (ws / "b.txt").write_text("beta", encoding="utf-8")
 
     fake = FakeLLM(
@@ -125,15 +129,15 @@ async def test_multiple_none_id_tool_calls_each_get_matching_result(tmp_path: Pa
                     "content": "",
                     "tool_calls": [
                         {
-                            "id": None,
+                            "id": call_id,
                             "type": "function",
                             "function": {
                                 "name": "read",
-                                "arguments": json.dumps({"path": str(ws / "a.txt")}),
+                                "arguments": json.dumps({"path": str(first)}),
                             },
                         },
                         {
-                            "id": None,
+                            "id": call_id,
                             "type": "function",
                             "function": {
                                 "name": "read",
@@ -153,34 +157,47 @@ async def test_multiple_none_id_tool_calls_each_get_matching_result(tmp_path: Pa
         ]
     )
 
+    calls: list[events.ToolCallSessionEvent] = []
     tool_results: list[events.ToolResultSessionEvent] = []
+    second_finished = asyncio.Event()
+
+    async def hold_first(event: events.HookEvent) -> None:
+        if isinstance(event, events.PreToolUseHookEvent) and event.args["path"] == str(first):
+            await asyncio.wait_for(second_finished.wait(), timeout=5)
+
     async with Engine() as engine:
         engine.save_connection(
             views.ConnectionInput(name="c", api_key="k", default_model="m")
         )
+        engine.add_hook("pre_tool_use", hold_first)
         session = engine.create_session(ws)
         session._session_orchestrator.llm_client = fake
 
-        def on_tool_result(e: events.SessionEvent) -> None:
+        def on_event(e: events.SessionEvent) -> None:
+            if isinstance(e, events.ToolCallSessionEvent):
+                calls.append(e)
             if isinstance(e, events.ToolResultSessionEvent):
                 tool_results.append(e)
+                second_finished.set()
 
-        await session.start(on_event=on_tool_result)
+        await session.start(on_event=on_event)
         try:
             assert await session.submit("read both") == "read both"
         finally:
             await session.close()
 
-    assert len(tool_results) == 2
-    # Parallel read results may arrive as events in completion order; the
-    # history messages still follow the model's emitted order.
-    assert any("alpha" in result.result for result in tool_results)
-    assert any("beta" in result.result for result in tool_results)
-    tool_messages = [
-        m.get("content") for m in fake.requests[1] if m.get("role") == "tool"
-    ]
-    assert "alpha" in str(tool_messages[0])
-    assert "beta" in str(tool_messages[1])
+    assert len(calls) == len(tool_results) == 2
+    # Events arrive in reverse order, but history retains the model's order and IDs.
+    assert "beta" in tool_results[0].result
+    assert "alpha" in tool_results[1].result
+    assert [e.tool_call_id for e in calls + tool_results] == [call_id] * 4
+    ids = [e.correlation_id for e in calls]
+    assert all(ids) and len(set(ids)) == 2
+    assert [e.correlation_id for e in tool_results] == ids[::-1]
+    tool_messages = [m for m in fake.requests[1] if m.get("role") == "tool"]
+    assert [m["tool_call_id"] for m in tool_messages] == [call_id, call_id]
+    assert "alpha" in tool_messages[0]["content"]
+    assert "beta" in tool_messages[1]["content"]
 
 
 def test_read_only_tools_are_parallel_while_mutating_tools_stay_serial() -> None:

@@ -14,6 +14,7 @@ import copy
 import json
 from collections.abc import Mapping
 from pathlib import Path
+from uuid import uuid4
 
 from ...events import ToolCallSessionEvent, ToolResultSessionEvent
 from ..actions.tools import SessionToolView, Tool, ToolMode, spill_file_path
@@ -214,6 +215,14 @@ async def process_one_tool_call(
     name = function.get("name") if function else ""
     raw_args = function.get("arguments") if function else ""
     tool_call_id = call.get("id")
+    correlation_id = uuid4().hex
+
+    def emit_result(result: str) -> None:
+        bridge.emit(
+            ToolResultSessionEvent(
+                name=name, result=result, tool_call_id=tool_call_id, correlation_id=correlation_id
+            )
+        )
 
     try:
         parsed: object = json.loads(raw_args) if raw_args.strip() else {}
@@ -222,11 +231,16 @@ async def process_one_tool_call(
         tool_args: dict[str, object] = parsed
     except ValueError as exc:
         result = f"Error: failed to parse tool arguments: {exc}"
-        bridge.emit(ToolResultSessionEvent(name=name, result=result, tool_call_id=tool_call_id))
+        emit_result(result)
         return tool_call_id, result
 
     bridge.emit(
-        ToolCallSessionEvent(name=name, args=copy.deepcopy(tool_args), tool_call_id=tool_call_id)
+        ToolCallSessionEvent(
+            name=name,
+            args=copy.deepcopy(tool_args),
+            tool_call_id=tool_call_id,
+            correlation_id=correlation_id,
+        )
     )
     # Once tool_call fired, a matching tool_result must always follow. Default
     # to cancellation text so Stop mid-execute still reports a result to the UI;
@@ -296,7 +310,7 @@ async def process_one_tool_call(
             )
         )
     finally:
-        bridge.emit(ToolResultSessionEvent(name=name, result=result, tool_call_id=tool_call_id))
+        emit_result(result)
     return tool_call_id, result
 
 
