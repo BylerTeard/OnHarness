@@ -205,10 +205,10 @@ def set_tool_result(
             if not isinstance(group, ToolGroup):
                 continue
             for ci, call in enumerate(group.calls):
-                match = call.id == call_id or (
-                    not call_id and call.name == name and call.output is None
-                )
-                if not match:
+                if call.output is not None or call.id != call_id:
+                    continue
+                # Without an ID, take the first pending call for this tool.
+                if not call_id and call.name != name:
                     continue
                 calls = list(group.calls)
                 calls[ci] = replace(call, output=output.rstrip())
