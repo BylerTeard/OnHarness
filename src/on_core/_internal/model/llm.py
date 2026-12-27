@@ -315,7 +315,6 @@ async def drain_retired_clients() -> None:
         await asyncio.gather(*pending, return_exceptions=True)
 
 
-_OPENAI_DEFAULT_BASE_URL = "https://api.openai.com/v1"
 # Session-scoped cache: fetched once per app launch (or per key/URL change),
 # refreshed on demand via force=True (the picker's refresh button).
 _MODEL_CATALOG_CACHE: dict[tuple[str, str, str], tuple[ModelOptionInternal, ...]] = {}
@@ -604,8 +603,6 @@ async def list_connection_models(
         else infer_provider_id(connection.base_url)
     )
     endpoint_base = connection.base_url.strip().rstrip("/")
-    if not endpoint_base and provider_id == "openai":
-        endpoint_base = _OPENAI_DEFAULT_BASE_URL
     if not endpoint_base:
         raise ValueError(f"connection '{connection.name}' has no base_url")
 
@@ -691,14 +688,16 @@ class LLMClient:
         if self._transport.build_headers is not None:
             headers.update(self._transport.build_headers())
 
-        # Stay constructible before first-run setup: no key means no client.
-        # Disable SDK retries (max_retries=0) so chat() owns backoff, on_note
-        # notifications, cancellation, and pre-token stream retry in one place.
-        if connection is None or not connection.api_key:
+        # Stay constructible before first-run setup: no key or endpoint means
+        # no client. Disable SDK retries (max_retries=0) so chat() owns
+        # backoff, on_note notifications, cancellation, and pre-token stream
+        # retry in one place. Never pass base_url=None to AsyncOpenAI, which
+        # would silently default to api.openai.com for non-OpenAI providers.
+        if connection is None or not connection.api_key or not base_url.strip():
             return None
         return AsyncOpenAI(
             api_key=connection.api_key,
-            base_url=base_url or None,
+            base_url=base_url.strip(),
             default_headers=headers,
             timeout=_DEFAULT_TIMEOUT,
             max_retries=0,

@@ -18,7 +18,7 @@ from on_core._internal.model.llm import (
     parse_opencode_models,
     parse_opencode_usage,
 )
-from on_core._internal.state.config import ConnectionInternal
+from on_core._internal.state.config import ConnectionInternal, parse_connection
 from on_desktop.formatting import format_context_window
 
 
@@ -150,8 +150,10 @@ async def test_list_connection_models_opencode_openai_and_deepseek_caching() -> 
     # OpenCode Go catalog fetch sends Bearer auth when configured and caches per key.
     assert calls == [("https://opencode.ai/inference/go/openai/v1/models", "Bearer oc-key")]
 
-    # OpenAI empty base_url resolves to https://api.openai.com/v1/models with Bearer auth.
-    openai_conn = ConnectionInternal(name="oai", provider="openai", base_url="", api_key="sk-oai")
+    # OpenAI preset base_url resolves to https://api.openai.com/v1/models with Bearer auth.
+    openai_conn = parse_connection(
+        {"name": "oai", "provider": "openai", "base_url": "", "api_key": "sk-oai"}
+    )
     oai_models = await list_connection_models(openai_conn, transport=transport)
     assert oai_models == (ModelOptionInternal("deepseek-chat", "deepseek-chat"),)
     assert calls[-1] == ("https://api.openai.com/v1/models", "Bearer sk-oai")
@@ -173,8 +175,11 @@ async def test_list_connection_models_opencode_openai_and_deepseek_caching() -> 
         ("https://api.deepseek.com/models", "Bearer sk-a"),
     ]
 
-    # Custom endpoint with missing base_url fails loudly.
-    bad_custom = ConnectionInternal(name="bad", provider="custom", base_url="", api_key="k")
+    # Custom endpoint with missing base_url fails loudly even if validation is bypassed.
+    bad_custom = ConnectionInternal(
+        name="bad", provider="custom", base_url="https://example.invalid/v1", api_key="k"
+    )
+    object.__setattr__(bad_custom, "base_url", "")
     with pytest.raises(ValueError, match="no base_url"):
         await list_connection_models(bad_custom, transport=transport)
 

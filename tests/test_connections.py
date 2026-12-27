@@ -497,25 +497,93 @@ async def test_editing_connection_preserves_omitted_typed_and_dict_fields() -> N
         assert conn.default_model == "model-2"
         assert conn.default_context_window == 111_000
 
+        # Clearing base_url on a custom connection fails loudly instead of
+        # falling back to api.openai.com.
+        with pytest.raises(ValueError, match="base_url is required"):
+            engine.save_connection(
+                views.ConnectionInput(name="b", base_url="", default_model=""),
+                existing_name="b",
+            )
         engine.save_connection(
-            views.ConnectionInput(name="b", base_url="", default_model=""),
+            views.ConnectionInput(name="b", default_model=""),
             existing_name="b",
         )
         conn = snapshot("b")
-        assert conn.base_url == ""
+        assert conn.base_url == "https://custom.example/v1"
         assert conn.default_model == ""
         assert conn.default_context_window == 111_000
 
-        # Creation defaults match the plain-dict path.
+        # Creation defaults match the plain-dict path and resolve the OpenAI preset URL.
         engine.save_connection(views.ConnectionInput(name="fresh", api_key="k"))
         engine.save_connection({"name": "fresh-dict", "api_key": "k"})
         for name in ("fresh", "fresh-dict"):
             created = snapshot(name)
             assert created.provider == "openai"
-            assert created.base_url == ""
+            assert created.base_url == "https://api.openai.com/v1"
             assert created.default_model == ""
             assert created.default_context_window == 300_000
 
         # Edit still requires a name.
         with pytest.raises(ValueError, match="connection name is required"):
             engine.save_connection({"api_key": "k"}, existing_name="fresh")
+
+
+async def test_non_openai_empty_base_url_never_targets_openai(tmp_path: Path) -> None:
+    from on_core._internal.model.llm import LLMClient
+    from on_core._internal.state.config import (
+        ConnectionInternal,
+        parse_connection,
+        parse_connections,
+    )
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    # Preset providers resolve empty base_url to their own preset URL.
+    ds = parse_connection({"name": "ds", "provider": "deepseek", "api_key": "sk-ds"})
+    assert ds.base_url == "https://api.deepseek.com"
+    oc = parse_connection({"name": "oc", "provider": "opencode", "api_key": "sk-oc"})
+    assert oc.base_url == "https://opencode.ai/inference/go/openai/v1"
+    oai = parse_connection({"name": "oai", "provider": "openai", "api_key": "sk-oai"})
+    assert oai.base_url == "https://api.openai.com/v1"
+
+    # Custom provider rejects empty/blank base_url at construction, save, and ephemeral paths.
+    with pytest.raises(ValueError, match="base_url is required"):
+        ConnectionInternal(name="c", provider="custom", base_url="", api_key="sk-secret")
+    with pytest.raises(ValueError, match="base_url is required"):
+        parse_connection(
+            {"name": "c", "provider": "custom", "base_url": "   ", "api_key": "sk-secret"}
+        )
+
+    async with Engine() as engine:
+        with pytest.raises(ValueError, match="base_url is required"):
+            engine.save_connection(
+                views.ConnectionInput(name="c", provider="custom", api_key="sk-secret")
+            )
+        with pytest.raises(ValueError, match="base_url is required"):
+            engine.create_session(
+                ws,
+                connection=views.ConnectionInput(
+                    name="c", provider="custom", api_key="sk-secret", default_model="m"
+                ),
+            )
+
+    # Legacy config.json entry with custom + empty base_url is dropped on load.
+    conns, default_name = parse_connections(
+        {
+            "connections": [
+                {"name": "bad", "provider": "custom", "base_url": "", "api_key": "sk-secret"},
+                {"name": "legacy-ds", "provider": "deepseek", "base_url": "", "api_key": "sk-ds"},
+            ],
+            "default_connection": "bad",
+        }
+    )
+    assert [c.name for c in conns] == ["legacy-ds"]
+    assert conns[0].base_url == "https://api.deepseek.com"
+    assert default_name == "legacy-ds"
+
+    # Even if validation were bypassed, LLMClient refuses to construct an OpenAI client.
+    object.__setattr__(ds, "base_url", "")
+    client = LLMClient(ds, model="deepseek-chat")
+    assert client.configured is False
+    assert client._client is None

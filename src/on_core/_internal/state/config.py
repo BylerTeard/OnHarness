@@ -45,7 +45,7 @@ PROVIDER_PRESETS: tuple[ProviderPresetInternal, ...] = (
     ProviderPresetInternal(
         id="openai",
         label="OpenAI",
-        base_url="",
+        base_url="https://api.openai.com/v1",
         model_hint="gpt-5",
         host_suffix="openai.com",
     ),
@@ -57,6 +57,7 @@ PROVIDER_PRESETS: tuple[ProviderPresetInternal, ...] = (
     ),
 )
 PROVIDER_LABELS: dict[str, str] = {p.id: p.label for p in PROVIDER_PRESETS}
+PROVIDER_BASE_URLS: dict[str, str] = {p.id: p.base_url for p in PROVIDER_PRESETS}
 PROVIDER_CHOICES: tuple[str, ...] = tuple(PROVIDER_LABELS)
 
 
@@ -105,6 +106,8 @@ class ConnectionInternal:
         if self.provider not in PROVIDER_CHOICES:
             choices = ", ".join(PROVIDER_CHOICES)
             raise ValueError(f"unknown provider '{self.provider}'; expected: {choices}")
+        if not self.base_url.strip():
+            raise ValueError("base_url is required")
         validate_context_window(self.default_context_window)
 
     def to_mapping(self) -> dict[str, object]:
@@ -132,10 +135,12 @@ def parse_connection(data: Mapping[str, object]) -> ConnectionInternal:
             raise ValueError(f"{key} must be a string")
     raw_window = data.get("default_context_window")
     default_window = WINDOW_DEFAULT if raw_window is None else validate_context_window(raw_window)
+    provider = fields["provider"].lower() or infer_provider_id(fields["base_url"])
+    base_url = fields["base_url"] or PROVIDER_BASE_URLS.get(provider, "")
     return ConnectionInternal(
         name=fields["name"],
-        provider=fields["provider"].lower() or infer_provider_id(fields["base_url"]),
-        base_url=fields["base_url"],
+        provider=provider,
+        base_url=base_url,
         api_key=fields["api_key"],
         default_model=fields["default_model"],
         default_context_window=default_window,
