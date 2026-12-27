@@ -1,8 +1,6 @@
 <div align="center">
 
-# OnHarness
-
-**Harness the model. Own the loop.**
+## OnHarness — Harness the model. Own the loop.
 
 Desktop AI agent harness built from scratch in Python. Bring your own model and let the agent work alongside you.
 
