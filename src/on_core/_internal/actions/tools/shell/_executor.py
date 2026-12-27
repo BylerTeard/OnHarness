@@ -486,6 +486,10 @@ async def run_local_shell(
     roots = writable_roots or (cwd,)
     kwargs = {
         "cwd": cwd,
+        # Non-interactive contract: never inherit the harness's fd 0, so a
+        # command that reads stdin gets immediate EOF instead of blocking on
+        # the terminal (or consuming the parent's piped input).
+        "stdin": asyncio.subprocess.DEVNULL,
         "stdout": asyncio.subprocess.PIPE,
         "stderr": asyncio.subprocess.PIPE,
         "env": env,
