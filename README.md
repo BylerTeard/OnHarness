@@ -1,47 +1,74 @@
+<div align="center">
+
 # onHarness
 
 **Harness the model. Own the loop.**
 
-<p align="center">
+Desktop AI agent harness built from scratch in Python. Bring your own model and let the agent work alongside you.
+
+<p>
   <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&amp;logoColor=white&amp;style=flat-square" alt="Python 3.11+">
-  <img src="https://img.shields.io/badge/Flet-1.x-02569B?style=flat-square" alt="Flet 1.x">
+  <img src="https://img.shields.io/badge/Flet-1.2%2B-02569B?style=flat-square" alt="Flet 1.2+">
   <img src="https://img.shields.io/badge/API-OpenAI--compatible-412991?style=flat-square" alt="OpenAI-compatible APIs">
   <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="MIT License">
   <img src="https://img.shields.io/badge/status-early%20development-orange?style=flat-square" alt="Early development">
 </p>
 
-onHarness is a desktop AI agent harness built from scratch. Bring your own
-model and let the agent work alongside you.
+[Getting started](#getting-started) · [Architecture](#architecture) · [Features](#features)
 
-*A hands-on learning project for an AI agent harness — still in early
-development.*
+<br>
 
-<p align="center">
-  <img src="docs/assets/home.png" alt="onHarness desktop app" width="860">
-</p>
+<img src="docs/assets/home.png" alt="onHarness desktop app" width="860">
+
+</div>
 
 ## Getting started
 
-**Prerequisite:** Python 3.11+
+**Prerequisite:** [Python 3.11+](https://www.python.org/downloads/)
 
-1. **Install dependencies**
+### Quick start
+
+1. **Start the app**
+
+   | macOS | Windows | Linux |
+   | :---: | :---: | :---: |
+   | `start_on_mac.command` | `start_on_win.bat` | `start_on_linux.sh` |
+
+2. **Configure on first run**
+
+   - **Connection:** Open **Settings → Connection** and add a provider.
+   - **Permissions** *(optional)*: Edit shell rules in **Settings → Permissions**.
+
+<details>
+<summary>Or set up manually</summary>
+
+1. **Create a virtual environment & install dependencies**
 
    ```bash
-   python -m pip install -r requirements.txt
+   # macOS / Linux
+   python3 -m venv .venv
+   .venv/bin/python -m pip install -r requirements.txt
+   ```
+
+   ```powershell
+   # Windows
+   py -3 -m venv .venv
+   .venv\Scripts\python.exe -m pip install -r requirements.txt
    ```
 
 2. **Launch the app**
 
    ```bash
-   python src/main.py
+   # macOS / Linux
+   .venv/bin/python src/main.py
    ```
 
-3. **Configure on first run**
+   ```powershell
+   # Windows
+   .venv\Scripts\python.exe src\main.py
+   ```
 
-   - **Connection:** Open **Settings → Connection** and add a provider
-     (OpenCode, DeepSeek, OpenAI, or any OpenAI-compatible endpoint).
-   - **Permissions** *(optional)*: Customize shell rules in
-     **Settings → Permissions** (or edit `permissions.json`).
+</details>
 
 ### Data directory
 
