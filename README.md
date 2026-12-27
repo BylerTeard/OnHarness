@@ -40,12 +40,15 @@ development.*
 
    - **Connection:** Open **Settings → Connection** and add a provider
      (OpenCode, DeepSeek, OpenAI, or any OpenAI-compatible endpoint).
-   - **Permissions** *(optional)*: Customize shell rules and the OS sandbox in
+   - **Permissions** *(optional)*: Customize shell rules in
      **Settings → Permissions** (or edit `permissions.json`).
 
 ### Data directory
 
-- **App data** (`<repo>/.on-harness/`): `config.json`, `desktop.json`, `mcp.json`, `permissions.json`, `memories/`, `skills/`, `sessions/`
+- **App data** (`<repo>/.on-harness/` in dev; platform user data dir when packaged):
+  - `config.json`, `desktop.json`, `mcp.json`, `permissions.json`
+  - `memories/`, `skills/`, `sessions/`
+  - `bin/wxc-exec.exe` *(Windows only — auto-downloaded MXC sandbox)*
 - **Project data** (`<project>/.on-harness/`): `memories/`, `skills/`
 
 ## Architecture
@@ -96,12 +99,14 @@ for details.
 
 - **Agent loop & tools.** Streaming agent loop with built-in tools grouped by
   purpose (`files`, `web`, `shell`, `mcp`, `context`, `agent`).
-- **Modes & permissions.** `plan` (`READ` only), `confirm` (`READ`/`WRITE`
-  tools + enabled MCP servers run automatically; file writes stay in workspace;
-  `shell` asks), and `trust` (runs without prompting unless a static shell
-  deny/ask rule applies). Optional
-  OS shell sandboxes (macOS Seatbelt, Linux Bubblewrap, Windows MXC) limit shell
-  writes to the project and temp dirs.
+- **Modes & permissions.**
+  - `plan`: read-only (`READ` tools only).
+  - `build`: default when a shell sandbox is active; runs `READ`,
+    workspace-scoped `WRITE`, enabled MCP servers, and sandboxed `shell`
+    (subject to static `deny` / `confirm` rules).
+  - **Shell sandbox:** Seatbelt (macOS), Bubblewrap (Linux), MXC (Windows,
+    auto-downloaded and Authenticode-verified). Always on when available;
+    otherwise locked to `plan`.
 - **Memory & skills.** User/project long-term memory, project instructions,
   and on-demand skills.
 - **Subagents & hooks.** Read-only `explore` subagent and app-global lifecycle
