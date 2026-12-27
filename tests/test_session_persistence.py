@@ -148,3 +148,86 @@ async def test_closed_session_becomes_inert_tombstone(tmp_path: Path) -> None:
             session.set_reasoning_effort("high")
         with pytest.raises(RuntimeError, match="closed"):
             session.switch_agent("build")
+
+
+async def test_close_during_shell_environment_prevents_start_and_hook(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from on_core._internal.loop import session_orchestrator as _orch
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    emitted_events: list[object] = []
+
+    async def fake_shell_env() -> dict[str, str]:
+        entered.set()
+        await release.wait()
+        return {}
+
+    monkeypatch.setattr(_orch, "shell_environment", fake_shell_env)
+
+    async with Engine() as engine:
+        session = engine.create_session(ws)
+        hooks = session._session_orchestrator._env.hooks
+        orig_emit = hooks.emit
+
+        async def record_emit(event: object) -> None:
+            emitted_events.append(event)
+            await orig_emit(event)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(hooks, "emit", record_emit)
+
+        start_task = asyncio.create_task(session.start())
+        await entered.wait()
+        await session.close()
+        release.set()
+
+        with pytest.raises(RuntimeError, match="closed"):
+            await start_task
+
+        assert session.status().state == "closed"
+        assert emitted_events == []
+        with pytest.raises(RuntimeError, match="closed"):
+            session.submit("hello")
+
+
+async def test_close_during_session_start_hook_keeps_session_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from on_core._internal.guards.hooks import SessionStartHookEvent, SessionStopHookEvent
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    emitted_types: list[type[object]] = []
+
+    async with Engine() as engine:
+        session = engine.create_session(ws)
+        hooks = session._session_orchestrator._env.hooks
+
+        async def blocking_emit(event: object) -> None:
+            emitted_types.append(type(event))
+            if isinstance(event, SessionStartHookEvent):
+                entered.set()
+                await release.wait()
+
+        monkeypatch.setattr(hooks, "emit", blocking_emit)
+
+        start_task = asyncio.create_task(session.start())
+        await entered.wait()
+        await session.close()
+        release.set()
+
+        with pytest.raises(RuntimeError, match="closed"):
+            await start_task
+
+        assert session.status().state == "closed"
+        assert SessionStartHookEvent in emitted_types
+        assert SessionStopHookEvent not in emitted_types
+        with pytest.raises(RuntimeError, match="closed"):
+            session.submit("hello")

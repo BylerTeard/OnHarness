@@ -927,7 +927,7 @@ class Engine:
             metadata,
         )
 
-    def delete_session(self, session: Session | str) -> None:
+    def delete_session(self, session_id: str) -> None:
         """Delete one persisted session and remove it from the saved index.
 
         Refuses deletion while a tracked live session is actively running a
@@ -938,20 +938,14 @@ class Engine:
         close it separately.
 
         Args:
-            session: A :class:`Session` owned by this ``Engine`` (its id is
-                used), or a persisted session id string.
+            session_id: Persisted session id string.
 
         Raises:
-            ValueError: If a :class:`Session` object is not tracked by this
-                ``Engine`` (including closed sessions).
             RuntimeError: If the engine is terminated or the live session is
                 busy.
         """
         self._require_running()
-        session_id = session.session_id if isinstance(session, Session) else session
         live = self._sessions.get(session_id)
-        if isinstance(session, Session) and live is not session:
-            raise ValueError(f"Unknown session: {session_id!r}")
         if live is not None and live.busy:
             raise RuntimeError("Cannot delete a session while a turn is running")
         _session_store.remove(self._paths.sessions_dir, session_id)

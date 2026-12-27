@@ -491,6 +491,8 @@ class SessionOrchestrator:
         if self._lifecycle_state == "started":
             return
         await shell_environment()
+        if self._lifecycle_state == "closed":
+            raise RuntimeError("SessionOrchestrator is closed")
         # ----------------------------------------------------------
         # Hook: session_start
         # ----------------------------------------------------------
@@ -501,6 +503,8 @@ class SessionOrchestrator:
                 parent_session_id=self.parent_id,
             ),
         )
+        if self._lifecycle_state == "closed":
+            raise RuntimeError("SessionOrchestrator is closed")
         self._lifecycle_state = "started"
 
     async def close(self) -> None:
