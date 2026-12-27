@@ -711,7 +711,12 @@ async def test_authorize_tool_call_unsandboxed_never_memorizes_or_reuses_allow(
     )
     s_confirm = FakeSession(ApprovalMode.CONFIRM, sandbox_enabled=False)
     res = await authorize_tool_call(
-        SHELL_TOOL, "shell", {"command": "echo hi"}, session=s_confirm, bridge=bridge
+        SHELL_TOOL,
+        "shell",
+        {"command": "echo hi"},
+        session=s_confirm,
+        bridge=bridge,
+        approval_mode=s_confirm.approval_mode,
     )
     assert res is None
     assert s_confirm.session_allows == set()
@@ -728,7 +733,12 @@ async def test_authorize_tool_call_unsandboxed_never_memorizes_or_reuses_allow(
     s_trust = FakeSession(ApprovalMode.TRUST, sandbox_enabled=True)
     s_trust.session_allows.add(allow_key)
     res2 = await authorize_tool_call(
-        SHELL_TOOL, "shell", {"command": "echo hi"}, session=s_trust, bridge=bridge
+        SHELL_TOOL,
+        "shell",
+        {"command": "echo hi"},
+        session=s_trust,
+        bridge=bridge,
+        approval_mode=s_trust.approval_mode,
     )
     assert res2 is None
     assert seen[-1][1] == "sandbox_gate"
@@ -814,10 +824,20 @@ async def test_authorize_tool_call_serializes_parallel_session_allow(
     bridge = make_session_bridge(on_confirm_request=on_confirm_request)
     results = await asyncio.gather(
         authorize_tool_call(
-            SHELL_TOOL, "shell", {"command": "echo hi"}, session=session, bridge=bridge
+            SHELL_TOOL,
+            "shell",
+            {"command": "echo hi"},
+            session=session,
+            bridge=bridge,
+            approval_mode=session.approval_mode,
         ),
         authorize_tool_call(
-            SHELL_TOOL, "shell", {"command": "echo hi"}, session=session, bridge=bridge
+            SHELL_TOOL,
+            "shell",
+            {"command": "echo hi"},
+            session=session,
+            bridge=bridge,
+            approval_mode=session.approval_mode,
         ),
     )
     assert results == [None, None]

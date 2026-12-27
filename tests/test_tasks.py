@@ -502,6 +502,7 @@ async def test_shell_background_mode_cancel_and_stop_turn_isolation(tmp_path: Pa
                 {"command": "echo hi", "mode": "background"},
                 session=runtime,
                 bridge=runtime._bridge,
+                approval_mode=runtime.approval_mode,
             )
             assert denial is not None and "not available in plan mode" in denial.lower()
             assert session.snapshot().tasks == ()

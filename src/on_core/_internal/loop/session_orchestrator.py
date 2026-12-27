@@ -633,6 +633,7 @@ class SessionOrchestrator:
             # edits never invalidate prompt caches mid-conversation; new
             # memories apply on new sessions (or via memory_search).
             self._clear_completed_checklist_before_turn()
+            turn_agent = self._agent
             return await run_turn(
                 user_inputs,
                 messages=self._messages,
@@ -641,11 +642,12 @@ class SessionOrchestrator:
                 tool_schemas=self._tool_schemas,
                 hooks=self._env.hooks,
                 bridge=self._bridge,
-                agent=self._agent,
+                agent=turn_agent,
                 reasoning_effort=self.reasoning_effort,
-                # Pass the renderer so compaction re-injection refreshes the
-                # status block (including the current checklist) mid-turn.
-                agent_status=self._render_agent_status,
+                # Pass a renderer bound to this turn's agent snapshot so
+                # compaction re-injection refreshes live checklist/tasks/sandbox
+                # without leaking a mid-turn mode switch into the active turn.
+                agent_status=lambda: self._render_agent_status(turn_agent),
                 session=self,
             )
 
@@ -1210,7 +1212,7 @@ class SessionOrchestrator:
             workspace=str(self.workspace),
         )
 
-    def _render_agent_status(self) -> str:
+    def _render_agent_status(self, agent: AgentProfile | None = None) -> str:
         """Environment and policy metadata injected before each request."""
         sb = sandbox_status()
         if sb.enabled and self.sandbox_enabled:
@@ -1232,7 +1234,7 @@ class SessionOrchestrator:
         )
         return render_agent_status(
             workspace=self.workspace,
-            agent=self._agent,
+            agent=(self._agent if agent is None else agent),
             web_search_enabled=self.web_search_enabled,
             checklist=self._checklist,
             messages=self._messages,

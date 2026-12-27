@@ -686,6 +686,7 @@ async def test_trust_mode_requires_active_shell_sandbox(
                 session._session_orchestrator,
                 SHELL_TOOL,
                 {"command": "pytest -q"},
+                approval_mode=session._session_orchestrator.approval_mode,
             )
             assert dec.result is ToolPermission.CONFIRM
             assert dec.memorizable is False
@@ -695,6 +696,7 @@ async def test_trust_mode_requires_active_shell_sandbox(
                 session._session_orchestrator,
                 SHELL_TOOL,
                 {"command": "pytest -q"},
+                approval_mode=session._session_orchestrator.approval_mode,
             )
             assert dec_unavail.result is ToolPermission.CONFIRM
             assert dec_unavail.memorizable is False
@@ -738,6 +740,7 @@ async def test_trust_mode_requires_active_shell_sandbox(
                 session._session_orchestrator,
                 SHELL_TOOL,
                 {"command": "pytest -q"},
+                approval_mode=session._session_orchestrator.approval_mode,
             )
             assert dec.result is ToolPermission.CONFIRM
             assert dec.stage == "sandbox_gate"
@@ -782,6 +785,7 @@ async def test_trust_mode_blocked_by_real_sandbox_off_env_var(
                     session._session_orchestrator,
                     SHELL_TOOL,
                     {"command": "echo hi"},
+                    approval_mode=session._session_orchestrator.approval_mode,
                 )
                 assert dec.result is ToolPermission.CONFIRM
                 assert dec.memorizable is False

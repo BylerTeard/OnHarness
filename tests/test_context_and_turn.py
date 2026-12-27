@@ -948,3 +948,423 @@ async def test_memory_tools_use_live_disk_while_prompt_stays_frozen(tmp_path: Pa
         assert "remember beta" not in prompt
         assert "remember gamma" not in prompt
         await session.close()
+
+
+async def test_mid_turn_agent_switch_keeps_running_turn_approval_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #27: switching mode mid-turn must apply only to the next turn."""
+    from dataclasses import replace
+
+    from on_core._internal.actions.tools.shell.shell import SHELL_TOOL
+    from on_core._internal.loop import session_orchestrator, tool_dispatch
+    from on_core._internal.primitives.sandbox import SandboxStatus
+
+    active_sb = lambda: SandboxStatus(enabled=True, backend="seatbelt")  # noqa: E731
+    monkeypatch.setattr(session_orchestrator, "sandbox_status", active_sb)
+    monkeypatch.setattr(tool_dispatch, "sandbox_status", active_sb)
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    blocked_file = ws / "blocked.txt"
+    allowed_file = ws / "allowed.txt"
+    reverse_allowed = ws / "reverse_allowed.txt"
+    reverse_blocked = ws / "reverse_blocked.txt"
+    shell_runs: list[str] = []
+
+    async def fake_shell(command: str, timeout: int = 120000, mode: str = "serial", *, view) -> str:
+        shell_runs.append(command)
+        return f"ran:{command}"
+
+    def make_call(cid: str, name: str, args: dict[str, object]) -> dict[str, object]:
+        return {
+            "id": cid,
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args)},
+        }
+
+    # --- Direction 1: plan -> trust mid-turn ---
+    async with Engine(data_dir=tmp_path / "d1") as engine:
+        engine.save_connection(views.ConnectionInput(name="c", api_key="k", default_model="m"))
+        session = engine.create_session(ws)
+        runtime = session._session_orchestrator
+        runtime.tools["shell"] = replace(SHELL_TOOL, func=fake_shell)
+        switched = False
+
+        def switch_to_trust(_msgs: list[dict[str, object]]) -> None:
+            nonlocal switched
+            if not switched:
+                switched = True
+                session.switch_agent("trust")
+
+        fake = FakeLLM(
+            [
+                # Turn 1 (started in plan): tries write + parallel shell + serial shell.
+                (
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            make_call(
+                                "w1", "write", {"path": str(blocked_file), "content": "nope"}
+                            ),
+                            make_call("s1", "shell", {"command": "echo par", "mode": "parallel"}),
+                            make_call("s2", "shell", {"command": "echo ser"}),
+                        ],
+                    },
+                    {"prompt_tokens": 50, "completion_tokens": 10},
+                    "tool_calls",
+                ),
+                (
+                    {"role": "assistant", "content": "turn 1 done"},
+                    {"prompt_tokens": 80, "completion_tokens": 5},
+                    "stop",
+                ),
+                # Turn 2 (starts in trust): write + shell succeed.
+                (
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            make_call("w2", "write", {"path": str(allowed_file), "content": "ok"}),
+                            make_call("s3", "shell", {"command": "echo next"}),
+                        ],
+                    },
+                    {"prompt_tokens": 90, "completion_tokens": 10},
+                    "tool_calls",
+                ),
+                (
+                    {"role": "assistant", "content": "turn 2 done"},
+                    {"prompt_tokens": 110, "completion_tokens": 5},
+                    "stop",
+                ),
+            ],
+            on_call=switch_to_trust,
+        )
+        runtime.llm_client = fake
+        session.switch_agent("plan")
+        await session.start()
+        try:
+            assert await session.submit("turn 1") == "turn 1 done"
+            assert session.snapshot().agent_name == "trust"
+            assert not blocked_file.exists()
+            assert shell_runs == []
+            turn1_tool_msgs = [
+                m["content"] for m in fake.requests[1] if m.get("role") == "tool"
+            ]
+            assert len(turn1_tool_msgs) == 3
+            assert all("not available in plan mode" in msg for msg in turn1_tool_msgs)
+
+            assert await session.submit("turn 2") == "turn 2 done"
+            assert allowed_file.read_text(encoding="utf-8") == "ok"
+            assert shell_runs == ["echo next"]
+        finally:
+            await session.close()
+
+    # --- Direction 2: trust -> plan mid-turn ---
+    shell_runs.clear()
+    async with Engine(data_dir=tmp_path / "d2") as engine:
+        engine.save_connection(views.ConnectionInput(name="c", api_key="k", default_model="m"))
+        session = engine.create_session(ws)
+        runtime = session._session_orchestrator
+        runtime.tools["shell"] = replace(SHELL_TOOL, func=fake_shell)
+        switched = False
+
+        def switch_to_plan(_msgs: list[dict[str, object]]) -> None:
+            nonlocal switched
+            if not switched:
+                switched = True
+                session.switch_agent("plan")
+
+        fake2 = FakeLLM(
+            [
+                # Turn 1 (started in trust): write + shell still run despite mid-turn switch.
+                (
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            make_call(
+                                "rw1", "write", {"path": str(reverse_allowed), "content": "yes"}
+                            ),
+                            make_call("rs1", "shell", {"command": "echo ok"}),
+                        ],
+                    },
+                    {"prompt_tokens": 50, "completion_tokens": 10},
+                    "tool_calls",
+                ),
+                (
+                    {"role": "assistant", "content": "rev 1 done"},
+                    {"prompt_tokens": 80, "completion_tokens": 5},
+                    "stop",
+                ),
+                # Turn 2 (now plan): write is denied.
+                (
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            make_call(
+                                "rw2", "write", {"path": str(reverse_blocked), "content": "no"}
+                            ),
+                        ],
+                    },
+                    {"prompt_tokens": 90, "completion_tokens": 10},
+                    "tool_calls",
+                ),
+                (
+                    {"role": "assistant", "content": "rev 2 done"},
+                    {"prompt_tokens": 110, "completion_tokens": 5},
+                    "stop",
+                ),
+            ],
+            on_call=switch_to_plan,
+        )
+        runtime.llm_client = fake2
+        session.switch_agent("trust")
+        await session.start()
+        try:
+            assert await session.submit("rev 1") == "rev 1 done"
+            assert session.snapshot().agent_name == "plan"
+            assert reverse_allowed.read_text(encoding="utf-8") == "yes"
+            assert shell_runs == ["echo ok"]
+
+            assert await session.submit("rev 2") == "rev 2 done"
+            assert not reverse_blocked.exists()
+        finally:
+            await session.close()
+
+
+async def test_mid_turn_compaction_preserves_turn_agent_in_reinjected_status(
+    tmp_path: Path,
+) -> None:
+    """Mid-turn compaction re-injects the turn's snapshotted approval_mode, not the live switch."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    readable = ws / "info.txt"
+    readable.write_text("hello\n", encoding="utf-8")
+    blocked_after_compact = ws / "after_compact.txt"
+    allowed_next_turn = ws / "next_turn.txt"
+
+    async with Engine(data_dir=tmp_path / "d_compact") as engine:
+        engine.save_connection(
+            views.ConnectionInput(
+                name="c", api_key="k", default_model="m", default_context_window=1000
+            )
+        )
+        session = engine.create_session(ws)
+        runtime = session._session_orchestrator
+        switched = False
+
+        def switch_mid_turn(_msgs: list[dict[str, object]]) -> None:
+            nonlocal switched
+            if not switched:
+                switched = True
+                session.switch_agent("confirm")
+
+        fake = FakeLLM(
+            [
+                # Step 1 (plan): read file + high usage to cross compaction threshold.
+                (
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "r1",
+                                "type": "function",
+                                "function": {
+                                    "name": "read",
+                                    "arguments": json.dumps({"path": str(readable)}),
+                                },
+                            }
+                        ],
+                    },
+                    {"prompt_tokens": 900, "completion_tokens": 80},
+                    "tool_calls",
+                ),
+                # Compaction summary call triggered before step 2.
+                (
+                    {"role": "assistant", "content": "Summary of earlier work."},
+                    {"prompt_tokens": 120, "completion_tokens": 20},
+                    "stop",
+                ),
+                # Step 2 (still same plan turn after compaction): tries write -> must deny.
+                (
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "w1",
+                                "type": "function",
+                                "function": {
+                                    "name": "write",
+                                    "arguments": json.dumps(
+                                        {"path": str(blocked_after_compact), "content": "nope"}
+                                    ),
+                                },
+                            }
+                        ],
+                    },
+                    {"prompt_tokens": 150, "completion_tokens": 20},
+                    "tool_calls",
+                ),
+                (
+                    {"role": "assistant", "content": "plan turn finished"},
+                    {"prompt_tokens": 180, "completion_tokens": 10},
+                    "stop",
+                ),
+                # Turn 2 (now confirm): write succeeds.
+                (
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "w2",
+                                "type": "function",
+                                "function": {
+                                    "name": "write",
+                                    "arguments": json.dumps(
+                                        {"path": str(allowed_next_turn), "content": "ok"}
+                                    ),
+                                },
+                            }
+                        ],
+                    },
+                    {"prompt_tokens": 200, "completion_tokens": 10},
+                    "tool_calls",
+                ),
+                (
+                    {"role": "assistant", "content": "confirm turn finished"},
+                    {"prompt_tokens": 220, "completion_tokens": 5},
+                    "stop",
+                ),
+            ],
+            on_call=switch_mid_turn,
+        )
+        runtime.llm_client = fake
+        session.switch_agent("plan")
+        await session.start()
+        try:
+            assert await session.submit("inspect") == "plan turn finished"
+            assert session.snapshot().agent_name == "confirm"
+            assert not blocked_after_compact.exists()
+
+            # Request index 2 is step 2 right after compaction summary (index 1).
+            post_compact_msgs = fake.requests[2]
+            status_msgs = [
+                str(m.get("content", ""))
+                for m in post_compact_msgs
+                if "<agent status>" in str(m.get("content", ""))
+            ]
+            assert status_msgs
+            assert "approval_mode: plan" in status_msgs[-1]
+            assert "approval_mode: confirm" not in status_msgs[-1]
+
+            # Turn 2 sees confirm in status and allows in-workspace write.
+            assert await session.submit("now write") == "confirm turn finished"
+            assert allowed_next_turn.read_text(encoding="utf-8") == "ok"
+            turn2_status = [
+                str(m.get("content", ""))
+                for m in fake.requests[4]
+                if "<agent status>" in str(m.get("content", ""))
+            ]
+            assert turn2_status and "approval_mode: confirm" in turn2_status[-1]
+        finally:
+            await session.close()
+
+
+async def test_mid_turn_sandbox_disable_still_gates_trust_turn_shell(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Turning off the sandbox mid-trust-turn immediately gates shell while next turn is confirm."""
+    from dataclasses import replace
+
+    from on_core._internal.actions.tools.shell.shell import SHELL_TOOL
+    from on_core._internal.loop import session_orchestrator, tool_dispatch
+    from on_core._internal.primitives.sandbox import SandboxStatus
+
+    active_sb = lambda: SandboxStatus(enabled=True, backend="seatbelt")  # noqa: E731
+    monkeypatch.setattr(session_orchestrator, "sandbox_status", active_sb)
+    monkeypatch.setattr(tool_dispatch, "sandbox_status", active_sb)
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    written = ws / "ok.txt"
+    shell_runs: list[str] = []
+    confirm_prompts: list[tuple[str, str, str, bool]] = []
+
+    async def fake_shell(command: str, timeout: int = 120000, mode: str = "serial", *, view) -> str:
+        shell_runs.append(command)
+        return f"ran:{command}"
+
+    async def on_confirm(req: views.ConfirmRequest) -> str:
+        confirm_prompts.append((req.tool_name, req.stage, req.rule_id, req.memorizable))
+        return "deny"
+
+    async with Engine(data_dir=tmp_path / "d_sb") as engine:
+        engine.save_connection(views.ConnectionInput(name="c", api_key="k", default_model="m"))
+        session = engine.create_session(ws)
+        runtime = session._session_orchestrator
+        runtime.tools["shell"] = replace(SHELL_TOOL, func=fake_shell)
+        disabled = False
+
+        def disable_sandbox(_msgs: list[dict[str, object]]) -> None:
+            nonlocal disabled
+            if not disabled:
+                disabled = True
+                session.set_sandbox_enabled(False)
+
+        fake = FakeLLM(
+            [
+                (
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "w1",
+                                "type": "function",
+                                "function": {
+                                    "name": "write",
+                                    "arguments": json.dumps(
+                                        {"path": str(written), "content": "ok"}
+                                    ),
+                                },
+                            },
+                            {
+                                "id": "s1",
+                                "type": "function",
+                                "function": {
+                                    "name": "shell",
+                                    "arguments": json.dumps({"command": "echo unsandboxed"}),
+                                },
+                            },
+                        ],
+                    },
+                    {"prompt_tokens": 50, "completion_tokens": 10},
+                    "tool_calls",
+                ),
+                (
+                    {"role": "assistant", "content": "done"},
+                    {"prompt_tokens": 80, "completion_tokens": 5},
+                    "stop",
+                ),
+            ],
+            on_call=disable_sandbox,
+        )
+        runtime.llm_client = fake
+        session.switch_agent("trust")
+        await session.start(on_confirm=on_confirm)
+        try:
+            assert await session.submit("run") == "done"
+            assert session.snapshot().agent_name == "confirm"
+            assert written.read_text(encoding="utf-8") == "ok"
+            assert shell_runs == []
+            assert confirm_prompts == [("shell", "sandbox_gate", "sandbox.inactive_confirm", False)]
+        finally:
+            await session.close()

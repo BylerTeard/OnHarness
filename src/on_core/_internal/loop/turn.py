@@ -233,6 +233,7 @@ async def run_turn(
                 session=session,
                 hooks=hooks,
                 bridge=bridge,
+                approval_mode=agent.approval,
             )
 
             # 2.5 Let the progress policy decide whether this round needs a

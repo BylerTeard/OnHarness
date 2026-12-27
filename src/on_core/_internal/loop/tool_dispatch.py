@@ -28,7 +28,7 @@ from ..guards.permissions import (
 from ..input.messages import Messages, append_tool_result
 from ..primitives.sandbox import sandbox_status
 from ..state.constants import PARALLEL_TOOL_MAX
-from ..state.types import ToolCall, ToolPermission
+from ..state.types import ApprovalMode, ToolCall, ToolPermission
 from . import session_store as store
 from .session_bridge import SessionBridge
 
@@ -45,6 +45,8 @@ def _decide_current_permission(
     session,
     tool,
     tool_args: Mapping[str, object],
+    *,
+    approval_mode: ApprovalMode,
 ) -> PermissionDecision:
     """Single loop-side evaluation path used before and inside confirm_lock."""
     sb = sandbox_status()
@@ -59,7 +61,7 @@ def _decide_current_permission(
         tool,
         tool_args,
         workspace=session.workspace,
-        mode=session.approval_mode,
+        mode=approval_mode,
         shell_rules=_active_shell_rules(session),
         session_allows=session.session_allows,
         web_search_enabled=session.web_search_enabled,
@@ -101,6 +103,7 @@ async def process_tool_calls(
     session,
     hooks: HookDispatcher,
     bridge: SessionBridge,
+    approval_mode: ApprovalMode,
 ) -> None:
     """Execute one reply's calls in order, batching adjacent ``parallel`` calls.
 
@@ -138,6 +141,7 @@ async def process_tool_calls(
                     session=session,
                     hooks=hooks,
                     bridge=bridge,
+                    approval_mode=approval_mode,
                 )
             async with gate:
                 return await process_one_tool_call(
@@ -146,6 +150,7 @@ async def process_tool_calls(
                     session=session,
                     hooks=hooks,
                     bridge=bridge,
+                    approval_mode=approval_mode,
                 )
 
         active_tasks = [
@@ -186,6 +191,7 @@ async def process_tool_calls(
                     session=session,
                     hooks=hooks,
                     bridge=bridge,
+                    approval_mode=approval_mode,
                 )
                 record(index, tool_call_id, result)
         await flush_parallel()
@@ -210,6 +216,7 @@ async def process_one_tool_call(
     session,
     hooks: HookDispatcher,
     bridge: SessionBridge,
+    approval_mode: ApprovalMode,
 ) -> tuple[str | None, str]:
     """Parse, validate, hook, authorize, invoke one call, then report it."""
     function = call.get("function")
@@ -270,6 +277,7 @@ async def process_one_tool_call(
                 tool_args,
                 session=session,
                 bridge=bridge,
+                approval_mode=approval_mode,
             )
         if error is None:
             result = await call_tool_function(
@@ -318,10 +326,13 @@ async def authorize_tool_call(
     *,
     session,
     bridge: SessionBridge,
+    approval_mode: ApprovalMode,
 ) -> str | None:
     """Evaluate permission and ask for confirmation; return denial text or None."""
     # 1. Evaluate through the single loop-side decision path.
-    decision = _decide_current_permission(session, tool, tool_args)
+    decision = _decide_current_permission(
+        session, tool, tool_args, approval_mode=approval_mode
+    )
 
     # 2. DENY: return an error text to the model.
     if decision.result is ToolPermission.DENY:
@@ -335,7 +346,9 @@ async def authorize_tool_call(
     #    inside the lock so an "allow_session" granted by an earlier parallel
     #    call immediately allows waiting calls without prompting again.
     async with session.confirm_lock:
-        decision = _decide_current_permission(session, tool, tool_args)
+        decision = _decide_current_permission(
+            session, tool, tool_args, approval_mode=approval_mode
+        )
         if decision.result is ToolPermission.DENY:
             return _format_deny(tool.name, decision)
         if decision.result is ToolPermission.ALLOW:
