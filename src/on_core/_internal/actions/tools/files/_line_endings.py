@@ -1,26 +1,86 @@
-"""Line-ending detection and normalization shared by file edit tools."""
+"""Line-ending helpers shared by file edit and write tools."""
 
 from __future__ import annotations
 
+import re
+from pathlib import Path
 
-def detect_newline(data: bytes) -> str:
-    """Return the file's dominant line ending.
+_CHUNK_SIZE = 64 * 1024
+_CRLF_OR_BARE_LF = r"(?:\r\n|(?<!\r)\n)"
 
-    CRLF is checked before lone CR because it contains LF; a lone CR is the
-    classic Mac style. A file with no line break gets LF as the safe default.
-    """
-    if b"\r\n" in data:
+
+def _classify_counts(crlf: int, bare_lf: int, bare_cr: int) -> str | None:
+    if crlf > 0 and bare_lf == 0 and bare_cr == 0:
         return "\r\n"
-    if b"\r" in data:
-        return "\r"
-    return "\n"
+    if bare_lf > 0 and crlf == 0 and bare_cr == 0:
+        return "\n"
+    return None
 
 
-def normalize_newlines(text: str) -> str:
-    """Normalize CRLF and lone CR to LF for matching."""
-    return text.replace("\r\n", "\n").replace("\r", "\n")
+def detect_uniform_text_newline(text: str) -> str | None:
+    """Return ``'\\r\\n'`` or ``'\\n'`` only when every line break matches.
+
+    Returns ``None`` for mixed endings, any bare CR (treated as literal data),
+    or text with no line breaks.
+    """
+    crlf = text.count("\r\n")
+    return _classify_counts(crlf, text.count("\n") - crlf, text.count("\r") - crlf)
 
 
-def restore_newlines(text: str, eol: str) -> str:
-    """Convert LF back to the file's original line ending before writing."""
-    return text if eol == "\n" else text.replace("\n", eol)
+def detect_uniform_file_newline(path: Path, *, chunk_size: int = _CHUNK_SIZE) -> str | None:
+    """Stream-check whether a file uses a single uniform newline (CRLF or LF).
+
+    Tracks trailing CR across chunk boundaries so a CRLF split across two
+    reads is counted correctly and never fabricated from non-adjacent bytes.
+    Returns ``None`` for mixed files, bare CR bytes, or files without newlines.
+    """
+    prev_cr = False
+    has_crlf = False
+    has_bare_lf = False
+    with path.open("rb") as handle:
+        while chunk := handle.read(chunk_size):
+            if prev_cr:
+                if chunk.startswith(b"\n"):
+                    has_crlf = True
+                    if has_bare_lf:
+                        return None
+                    chunk = chunk[1:]
+                else:
+                    return None
+                prev_cr = False
+            if chunk.endswith(b"\r"):
+                prev_cr = True
+                chunk = chunk[:-1]
+            crlf = chunk.count(b"\r\n")
+            bare_lf = chunk.count(b"\n") - crlf
+            bare_cr = chunk.count(b"\r") - crlf
+            if bare_cr > 0:
+                return None
+            if crlf > 0:
+                has_crlf = True
+            if bare_lf > 0:
+                has_bare_lf = True
+            if has_crlf and has_bare_lf:
+                return None
+    if prev_cr:
+        return None
+    if has_crlf:
+        return "\r\n"
+    if has_bare_lf:
+        return "\n"
+    return None
+
+
+def compile_crlf_pattern(text: str) -> re.Pattern[str]:
+    """Compile a regex matching ``text`` with LF matching CRLF or bare LF only.
+
+    Bare CR is never matched as a line break, ``(?<!\\r)\\n`` prevents matching
+    the LF half of a CRLF, and trailing ``(?!\\n)`` prevents matching the CR
+    half of a CRLF. Runs directly on the original string without copying or
+    building per-character offset tables.
+    """
+    normalized = text.replace("\r\n", "\n")
+    pattern = _CRLF_OR_BARE_LF.join(re.escape(part) for part in normalized.split("\n"))
+    if normalized.endswith("\r"):
+        pattern += r"(?!\n)"
+    return re.compile(pattern)

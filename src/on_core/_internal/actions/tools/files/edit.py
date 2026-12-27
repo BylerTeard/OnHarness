@@ -3,13 +3,28 @@
 from __future__ import annotations
 
 import asyncio
-import os
 
 from ....state.types import ToolCapability
 from .._base import Tool, ToolMode, absolute_path
-from ._line_endings import detect_newline, normalize_newlines, restore_newlines
+from ._line_endings import (
+    compile_crlf_pattern,
+    detect_uniform_file_newline,
+    detect_uniform_text_newline,
+)
 
 # ---- edit -----------------------------------------------------------------
+
+
+def _span_eol(raw_text: str, start: int, end: int) -> str:
+    """Choose the EOL to apply to LF newlines inserted into a matched span."""
+    span = raw_text[start:end]
+    if "\n" in span:
+        return "\r\n" if detect_uniform_text_newline(span) == "\r\n" else "\n"
+    # Single-line match: follow the enclosing line's terminator if it is CRLF.
+    next_lf = raw_text.find("\n", end)
+    if next_lf > 0 and raw_text[next_lf - 1] == "\r":
+        return "\r\n"
+    return "\n"
 
 
 def edit_file(
@@ -26,22 +41,41 @@ def edit_file(
     if not isinstance(newString, str):
         raise ValueError("newString must be a string")
 
-    # Match on LF regardless of the file's line endings or what the model sent;
-    # untouched lines are restored to the file's original ending before writing.
-    old = normalize_newlines(oldString)
-    new = normalize_newlines(newString)
-    if old == new:
+    if oldString == newString:
         raise ValueError("No changes to apply: oldString and newString are identical.")
-    if old == "":
+    if oldString == "":
         raise ValueError("oldString must not be empty. Use write to create or overwrite a file.")
 
     target = absolute_path(path)
     if not target.is_file():
         raise FileNotFoundError(f"File not found: {target}")
-    raw = target.read_bytes()
-    eol = detect_newline(raw)
-    text = normalize_newlines(raw.decode("utf-8"))
-    count = text.count(old)
+    raw_text = target.read_bytes().decode("utf-8")
+
+    # Prefer an exact match so untouched bytes (including mixed EOLs and bare
+    # CRs) are never rewritten and explicit EOL edits work directly.
+    exact_count = raw_text.count(oldString)
+    if exact_count > 0:
+        if exact_count > 1 and not replaceAll:
+            raise ValueError(
+                f"Found {exact_count} matches for oldString, but expected exactly one. "
+                "Add more surrounding context to make oldString unique, "
+                "or set replaceAll=true to replace every occurrence."
+            )
+        replacements = exact_count if replaceAll else 1
+        updated = (
+            raw_text.replace(oldString, newString)
+            if replaceAll
+            else raw_text.replace(oldString, newString, 1)
+        )
+        target.write_bytes(updated.encode("utf-8"))
+        suffix = "" if replacements == 1 else "s"
+        return f"Edited {target} ({replacements} replacement{suffix})"
+
+    # Fallback: match with only CRLF normalized to LF (bare CR stays literal),
+    # splicing back untouched slices verbatim outside each matched span.
+    pattern = compile_crlf_pattern(oldString)
+    matches = list(pattern.finditer(raw_text))
+    count = len(matches)
     if count == 0:
         raise ValueError(
             f"Could not find oldString in {target}. "
@@ -54,9 +88,25 @@ def edit_file(
             "or set replaceAll=true to replace every occurrence."
         )
 
-    replacements = count if replaceAll else 1
-    updated = text.replace(old, new) if replaceAll else text.replace(old, new, 1)
-    target.write_bytes(restore_newlines(updated, eol).encode("utf-8"))
+    selected = matches if replaceAll else matches[:1]
+    parts: list[str] = []
+    cursor = 0
+    for match in selected:
+        orig_start, orig_end = match.span()
+        parts.append(raw_text[cursor:orig_start])
+        if "\r\n" in newString:
+            replacement = newString
+        else:
+            eol = _span_eol(raw_text, orig_start, orig_end)
+            replacement = newString if eol == "\n" else newString.replace("\n", eol)
+        parts.append(replacement)
+        cursor = orig_end
+    parts.append(raw_text[cursor:])
+    updated = "".join(parts)
+    if updated == raw_text:
+        raise ValueError("No changes to apply: oldString and newString are identical.")
+    target.write_bytes(updated.encode("utf-8"))
+    replacements = len(selected)
     suffix = "" if replacements == 1 else "s"
     return f"Edited {target} ({replacements} replacement{suffix})"
 
@@ -117,25 +167,19 @@ def write_file(path: str, content: str) -> str:
     if target.is_dir():
         raise IsADirectoryError(f"{target} is a directory")
     existed = target.exists()
-    if existed and target.is_file():
-        # Read both ends: a prefix catches normal text files, and a suffix
-        # catches long single-line files that only break near the end.
+    if existed and target.is_file() and "\r" not in content:
+        # Preserve CRLF only when the existing file is strictly uniform CRLF
+        # and the caller sent pure LF content; mixed files, bare CRs, and
+        # explicit CR/CRLF input are written verbatim.
         try:
-            with target.open("rb") as handle:
-                head = handle.read(64 * 1024)
-                size = handle.seek(0, os.SEEK_END)
-                if size > 64 * 1024:
-                    handle.seek(size - 64 * 1024)
-                    tail = handle.read()
-                else:
-                    tail = b""
+            eol = detect_uniform_file_newline(target)
         except OSError:
-            # Unreadable (for example, write-only): keep the model's content
+            # Unreadable (for example, write-only): keep the caller's content
             # as-is instead of failing a write that does not need old bytes.
             pass
         else:
-            eol = detect_newline(head + tail)
-            content = restore_newlines(normalize_newlines(content), eol)
+            if eol == "\r\n":
+                content = content.replace("\n", "\r\n")
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(content.encode("utf-8"))
     action = "Wrote" if existed else "Created"

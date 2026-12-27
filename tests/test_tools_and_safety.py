@@ -11,7 +11,8 @@ import httpx
 import pytest
 
 from on_core import Engine
-from on_core._internal.actions.tools.files.edit import edit_file
+from on_core._internal.actions.tools.files._line_endings import detect_uniform_file_newline
+from on_core._internal.actions.tools.files.edit import edit_file, write_file
 from on_core._internal.actions.tools.shell._executor import run_local_shell
 from on_core._internal.actions.tools.web._fetch import (
     MAX_REDIRECTS,
@@ -302,6 +303,70 @@ def test_edit_file_rejects_missing_and_ambiguous_matches(tmp_path: Path) -> None
         edit_file(str(target), "foo", "baz")
     edit_file(str(target), "foo", "baz", replaceAll=True)
     assert target.read_text(encoding="utf-8") == "baz bar baz\n"
+
+
+def test_edit_and_write_preserve_mixed_eol_and_bare_cr(tmp_path: Path) -> None:
+    # Issue #29 reproducer: single-line edit must leave untouched EOLs alone.
+    mixed = tmp_path / "mixed.sh"
+    mixed.write_bytes(b"#!/bin/sh\necho one\necho two\r\necho three\n")
+    edit_file(str(mixed), "two", "TWO")
+    assert mixed.read_bytes() == b"#!/bin/sh\necho one\necho TWO\r\necho three\n"
+
+    # Multi-line LF fallback matches a CRLF span without rewriting untouched LF lines.
+    edit_file(str(mixed), "echo TWO\necho three", "echo 2\necho 3")
+    assert mixed.read_bytes() == b"#!/bin/sh\necho one\necho 2\r\necho 3\n"
+
+    # Literal CR inside a line is neither converted nor treated as a line break.
+    with_cr = tmp_path / "progress.txt"
+    with_cr.write_bytes(b"a\rb\nkeep\r\n")
+    edit_file(str(with_cr), "keep", "KEEP")
+    assert with_cr.read_bytes() == b"a\rb\nKEEP\r\n"
+    with pytest.raises(ValueError, match="Could not find oldString"):
+        edit_file(str(with_cr), "a\nb", "x")
+
+    # Explicit EOL fix works instead of being rejected as a no-op.
+    eol_fix = tmp_path / "fix.txt"
+    eol_fix.write_bytes(b"a\r\nb\r\n")
+    edit_file(str(eol_fix), "a\r\nb", "a\nb")
+    assert eol_fix.read_bytes() == b"a\nb\r\n"
+
+    # Pure CRLF file edited with LF multi-line content keeps CRLF for the span.
+    crlf = tmp_path / "win.txt"
+    crlf.write_bytes(b"one\r\ntwo\r\nthree\r\n")
+    with pytest.raises(ValueError, match="No changes to apply"):
+        edit_file(str(crlf), "one\ntwo", "one\r\ntwo")
+    edit_file(str(crlf), "one\ntwo", "ONE\nTWO")
+    assert crlf.read_bytes() == b"ONE\r\nTWO\r\nthree\r\n"
+
+    # write does not force CRLF when overwriting mixed-EOL files or when CR is explicit.
+    write_file(str(mixed), "x\ny\nz\n")
+    assert mixed.read_bytes() == b"x\ny\nz\n"
+    write_file(str(crlf), "x\ny\nz\n")
+    assert crlf.read_bytes() == b"x\r\ny\r\nz\r\n"
+    write_file(str(crlf), "x\ny\r\nz\n")
+    assert crlf.read_bytes() == b"x\ny\r\nz\n"
+
+
+def test_detect_uniform_file_newline_handles_chunk_boundaries(tmp_path: Path) -> None:
+    split_crlf = tmp_path / "split_crlf.txt"
+    split_crlf.write_bytes(b"a" * 65535 + b"\r\n" + b"b" * 10 + b"\r\n")
+    assert detect_uniform_file_newline(split_crlf) == "\r\n"
+
+    mixed_across_chunks = tmp_path / "mixed_chunks.txt"
+    mixed_across_chunks.write_bytes(b"a" * 65535 + b"\r\n" + b"b" * 10 + b"\n")
+    assert detect_uniform_file_newline(mixed_across_chunks) is None
+
+    bare_cr_boundary = tmp_path / "bare_cr_boundary.txt"
+    bare_cr_boundary.write_bytes(b"a" * 65535 + b"\rb\n")
+    assert detect_uniform_file_newline(bare_cr_boundary) is None
+
+    trailing_bare_cr = tmp_path / "trailing_cr.txt"
+    trailing_bare_cr.write_bytes(b"a\r\nb\r")
+    assert detect_uniform_file_newline(trailing_bare_cr) is None
+
+    no_newlines = tmp_path / "single.txt"
+    no_newlines.write_bytes(b"hello")
+    assert detect_uniform_file_newline(no_newlines) is None
 
 
 async def test_large_tool_output_spills_to_outputs_dir(tmp_path: Path) -> None:
