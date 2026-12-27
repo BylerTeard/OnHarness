@@ -1779,7 +1779,7 @@ def EmptyStateView(
         padding=ft.Padding.symmetric(horizontal=24, vertical=32),
         content=ft.Text(
             BRAND_TAGLINE,
-            size=palette.fs(23),
+            size=palette.fs(25),
             weight=ft.FontWeight.W_600,
             color=palette.text,
             text_align=ft.TextAlign.CENTER,
