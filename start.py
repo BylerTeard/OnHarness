@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 MIN_PYTHON = (3, 11)
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parent
 VENV_DIR = ROOT / ".venv"
 REQUIREMENTS = ROOT / "requirements.txt"
 STAMP_FILE = VENV_DIR / ".requirements.sha256"

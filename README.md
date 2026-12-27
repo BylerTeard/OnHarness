@@ -36,6 +36,8 @@ Desktop AI agent harness built from scratch in Python. Bring your own model and 
    | :---: | :---: | :---: |
    | `start_on_mac.command` | `start_on_win.bat` | `start_on_linux.sh` |
 
+   Or run `python start.py`.
+
 2. **Configure on first run**
 
    - **Connection:** Open **Settings → Connection** and add a provider.

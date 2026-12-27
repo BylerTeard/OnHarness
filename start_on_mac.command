@@ -56,7 +56,7 @@ if ! PY="$(find_python)"; then
   exit 1
 fi
 
-"$PY" "scripts/launch.py" "$@"
+"$PY" "start.py" "$@"
 status=$?
 if [ "$status" -ne 0 ] && [ -t 0 ]; then
   read -r -p "Press Enter to close..."

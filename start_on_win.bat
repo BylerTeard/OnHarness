@@ -14,7 +14,7 @@ if not defined PY (
     exit /b 1
 )
 
-%PY% "scripts\launch.py" %*
+%PY% "start.py" %*
 set "RC=%errorlevel%"
 if %RC% neq 0 pause
 exit /b %RC%
