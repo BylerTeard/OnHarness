@@ -1,4 +1,4 @@
-"""Flet desktop frontend for onHarness.
+"""Flet desktop frontend for OnHarness.
 
 Run with ``python -m on_desktop``.
 """

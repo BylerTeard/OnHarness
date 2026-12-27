@@ -1493,7 +1493,7 @@ def AssistantTurnView(
             ft.Column(
                 [
                     ft.Text(
-                        "onHarness",
+                        "OnHarness",
                         size=palette.fs(12.5),
                         weight=ft.FontWeight.W_600,
                         color=palette.text_secondary,

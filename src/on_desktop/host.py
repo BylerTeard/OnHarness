@@ -516,7 +516,7 @@ class DesktopHost:
                 context_window=(
                     default_conn.default_context_window if default_conn is not None else 300_000
                 ),
-                title="onHarness" if not projects else "New conversation",
+                title="OnHarness" if not projects else "New conversation",
                 skills=(),
             )
         return UiState(
@@ -923,7 +923,7 @@ class DesktopHost:
         self.snapshot = self._snapshot()
 
     def _configure_page(self) -> None:
-        self.page.title = "onHarness"
+        self.page.title = "OnHarness"
         self._apply_theme_properties()
         self.page.padding = 0
         self.page.spacing = 0
@@ -1184,7 +1184,7 @@ class DesktopHost:
         ]
 
     def request_remove_project(self, path: str | Path) -> None:
-        """Remove a project from onHarness (never deletes files on disk).
+        """Remove a project from OnHarness (never deletes files on disk).
 
         Empty projects are removed immediately; projects with saved
         conversations show a confirmation dialog first.

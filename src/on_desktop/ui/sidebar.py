@@ -572,7 +572,7 @@ def _brand_header(
         [
             brand_mark(palette, size=26, variant="solid"),
             ft.Text(
-                "onHarness",
+                "OnHarness",
                 size=palette.fs(15),
                 weight=ft.FontWeight.W_700,
                 color=palette.text,

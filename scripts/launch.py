@@ -1,4 +1,4 @@
-"""Cross-platform launcher for onHarness.
+"""Cross-platform launcher for OnHarness.
 
 Ensures Python 3.11+, creates ``.venv`` on first run, installs or refreshes
 ``requirements.txt`` only when the file changes, enforces a single running
@@ -81,14 +81,14 @@ def _check_python_version() -> None:
     if sys.version_info < MIN_PYTHON:
         found = f"{sys.version_info.major}.{sys.version_info.minor}"
         needed = f"{MIN_PYTHON[0]}.{MIN_PYTHON[1]}"
-        raise SystemExit(f"[onHarness] Python {needed}+ is required, found {found}.")
+        raise SystemExit(f"[OnHarness] Python {needed}+ is required, found {found}.")
 
 
 def _run(cmd: list[str]) -> int:
     try:
         return subprocess.call(cmd, cwd=str(ROOT))
     except OSError as exc:
-        print(f"[onHarness] Failed to run {cmd[0]}: {exc}")
+        print(f"[OnHarness] Failed to run {cmd[0]}: {exc}")
         return 1
 
 
@@ -96,7 +96,7 @@ def _ensure_venv() -> Path:
     py = _venv_python()
     if py.is_file():
         return py
-    print("[onHarness] Creating virtual environment (.venv)...")
+    print("[OnHarness] Creating virtual environment (.venv)...")
     code = _run([sys.executable, "-m", "venv", str(VENV_DIR)])
     if code != 0 or not py.is_file():
         hint = (
@@ -104,13 +104,13 @@ def _ensure_venv() -> Path:
             if sys.platform == "linux"
             else ""
         )
-        raise SystemExit(f"[onHarness] Failed to create .venv{hint}.")
+        raise SystemExit(f"[OnHarness] Failed to create .venv{hint}.")
     return py
 
 
 def _ensure_dependencies(py: Path) -> None:
     if not REQUIREMENTS.is_file():
-        raise SystemExit(f"[onHarness] Missing {REQUIREMENTS.name}.")
+        raise SystemExit(f"[OnHarness] Missing {REQUIREMENTS.name}.")
     expected = _requirements_hash()
     if STAMP_FILE.is_file():
         try:
@@ -119,27 +119,27 @@ def _ensure_dependencies(py: Path) -> None:
             current = ""
         if current == expected:
             return
-    print("[onHarness] Installing dependencies from requirements.txt...")
+    print("[OnHarness] Installing dependencies from requirements.txt...")
     code = _run([str(py), "-m", "pip", "install", "-r", str(REQUIREMENTS)])
     if code != 0:
         raise SystemExit(
-            "[onHarness] Failed to install dependencies. "
+            "[OnHarness] Failed to install dependencies. "
             "Check your network connection or delete .venv and try again."
         )
     try:
         STAMP_FILE.write_text(expected, encoding="utf-8")
     except OSError as exc:
-        print(f"[onHarness] Warning: could not write dependency stamp: {exc}")
+        print(f"[OnHarness] Warning: could not write dependency stamp: {exc}")
 
 
 def _preflight(py: Path) -> None:
     if not ENTRY_SCRIPT.is_file():
-        raise SystemExit(f"[onHarness] Missing entry script: {ENTRY_SCRIPT}")
+        raise SystemExit(f"[OnHarness] Missing entry script: {ENTRY_SCRIPT}")
     check = "import sys; sys.path.insert(0, 'src'); import on_desktop.app"
     code = _run([str(py), "-c", check])
     if code != 0:
         raise SystemExit(
-            "[onHarness] Startup check failed. See error above. "
+            "[OnHarness] Startup check failed. See error above. "
             "If dependencies look broken, delete .venv/.requirements.sha256 and retry."
         )
 
@@ -177,17 +177,17 @@ def _launch_detached(py: Path, args: list[str]) -> int:
             **kwargs,  # type: ignore[arg-type]
         )
     except OSError as exc:
-        print(f"[onHarness] Failed to start app: {exc}")
+        print(f"[OnHarness] Failed to start app: {exc}")
         return 1
     time.sleep(STARTUP_CHECK_SECONDS)
     exit_code = proc.poll()
     if exit_code is not None and exit_code != 0:
         print(
-            f"[onHarness] App exited immediately (code {exit_code}). "
+            f"[OnHarness] App exited immediately (code {exit_code}). "
             f'Run "{py}" src/main.py to see details.'
         )
         return exit_code
-    print("[onHarness] App started.")
+    print("[OnHarness] App started.")
     return 0
 
 
@@ -198,16 +198,16 @@ def main() -> int:
     _check_python_version()
     launcher_lock = _try_acquire_lock(LAUNCHER_LOCK)
     if launcher_lock is None:
-        print("[onHarness] Already starting or running.")
+        print("[OnHarness] Already starting or running.")
         return 0
     try:
         if _is_locked(APP_LOCK):
-            print("[onHarness] Already running.")
+            print("[OnHarness] Already running.")
             return 0
         py = _ensure_venv()
         _ensure_dependencies(py)
         _preflight(py)
-        print("[onHarness] Starting app...")
+        print("[OnHarness] Starting app...")
         return _launch_detached(py, sys.argv[1:])
     finally:
         launcher_lock.close()

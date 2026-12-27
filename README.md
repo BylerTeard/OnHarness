@@ -1,6 +1,6 @@
 <div align="center">
 
-# onHarness
+# OnHarness
 
 **Harness the model. Own the loop.**
 
@@ -18,7 +18,7 @@ Desktop AI agent harness built from scratch in Python. Bring your own model and 
 
 <br>
 
-<img src="docs/assets/home.png" alt="onHarness desktop app" width="860">
+<img src="docs/assets/home.png" alt="OnHarness desktop app" width="860">
 
 </div>
 

@@ -1,4 +1,4 @@
-# onHarness Test Suite (CI-ready)
+# OnHarness Test Suite (CI-ready)
 
 Focused, deterministic, offline tests covering `on_core` and `on_desktop`
 (intentionally excludes the gitignored `on_tui/` prototype).

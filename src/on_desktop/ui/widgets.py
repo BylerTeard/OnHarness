@@ -199,7 +199,7 @@ def brand_mark(
     size: int = 26,
     variant: str = "solid",
 ) -> ft.Container:
-    """Single-star onHarness emblem matching the app icon geometry and gradient."""
+    """Single-star OnHarness emblem matching the app icon geometry and gradient."""
     radius = round(size * 0.27)
     if variant == "solid":
         bg = palette.surface

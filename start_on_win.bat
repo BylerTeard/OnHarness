@@ -9,7 +9,7 @@ if not defined PY call :try_py python
 if not defined PY call :try_py python3
 
 if not defined PY (
-    echo [onHarness] Python 3.11+ not found. Please install it from https://www.python.org/downloads/
+    echo [OnHarness] Python 3.11+ not found. Please install it from https://www.python.org/downloads/
     pause
     exit /b 1
 )

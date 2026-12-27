@@ -1,4 +1,4 @@
-# onHarness 架构与上手指南
+# OnHarness 架构与上手指南
 
 > 这是一份从 **Agent 基本原理**与**完整运行流程**，自然过渡到**目录分层与核心设计**的上手指南。
 > 英文版见 [ARCHITECTURE.md](ARCHITECTURE.md)。
@@ -311,4 +311,4 @@ python -m pip install -r requirements.txt
 bash tests/run.sh all
 ```
 
-开发期默认数据目录为仓库根目录 `.on-harness/`，打包桌面端使用各平台标准用户数据目录（macOS 为 `~/Library/Application Support/onHarness`，Windows 为 `%APPDATA%\onHarness`，Linux 为 `$XDG_DATA_HOME/on-harness`）。
+开发期默认数据目录为仓库根目录 `.on-harness/`，打包桌面端使用各平台标准用户数据目录（macOS 为 `~/Library/Application Support/OnHarness`，Windows 为 `%APPDATA%\OnHarness`，Linux 为 `$XDG_DATA_HOME/on-harness`）。

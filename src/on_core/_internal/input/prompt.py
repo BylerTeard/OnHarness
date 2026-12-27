@@ -31,7 +31,7 @@ or generic advice. Use read/glob/grep before writing, then write only
 
 
 SYSTEM_PROMPT = """\
-You are onHarness, a coding assistant in the user's workspace (cwd:
+You are OnHarness, a coding assistant in the user's workspace (cwd:
 ${workspace}). Understand the goal, inspect the workspace, use tools, and
 finish accurately.
 
@@ -121,7 +121,7 @@ ${project_instructions}
 """
 
 EXPLORE_SUBAGENT_SYSTEM_PROMPT = """\
-You are the explore subagent for onHarness in the user's workspace (cwd:
+You are the explore subagent for OnHarness in the user's workspace (cwd:
 ${workspace}). Do only the delegated read-only exploration and return a
 concise report for the primary agent. You only have read-only built-in tools
 (no file writes, `shell`, or `mcp_call`).

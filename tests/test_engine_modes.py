@@ -159,15 +159,15 @@ def test_user_dir_uses_platform_standard_paths_when_packaged(
 
     monkeypatch.setattr(_persistence.sys, "platform", "darwin")
     monkeypatch.setattr(_persistence, "_is_windows", lambda: False)
-    assert _persistence.user_dir() == fake_home / "Library" / "Application Support" / "onHarness"
+    assert _persistence.user_dir() == fake_home / "Library" / "Application Support" / "OnHarness"
 
     monkeypatch.setattr(_persistence.sys, "platform", "win32")
     monkeypatch.setattr(_persistence, "_is_windows", lambda: True)
     win_appdata = tmp_path / "roaming"
     monkeypatch.setenv("APPDATA", str(win_appdata))
-    assert _persistence.user_dir() == win_appdata / "onHarness"
+    assert _persistence.user_dir() == win_appdata / "OnHarness"
     monkeypatch.delenv("APPDATA")
-    assert _persistence.user_dir() == fake_home / "AppData" / "Roaming" / "onHarness"
+    assert _persistence.user_dir() == fake_home / "AppData" / "Roaming" / "OnHarness"
 
     monkeypatch.setattr(_persistence.sys, "platform", "linux")
     monkeypatch.setattr(_persistence, "_is_windows", lambda: False)

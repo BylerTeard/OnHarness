@@ -1,4 +1,4 @@
-# onHarness Architecture & Onboarding Guide
+# OnHarness Architecture & Onboarding Guide
 
 > A concise guide walking from **agent fundamentals** and **end-to-end flow**
 > to **directory layering and core design**.
@@ -326,4 +326,4 @@ python -m pip install -r requirements.txt
 bash tests/run.sh all
 ```
 
-By default, data lives in `.on-harness/` at the repo root during development, or in the OS-standard per-user data directory for packaged desktop builds (`~/Library/Application Support/onHarness` on macOS, `%APPDATA%\onHarness` on Windows, `$XDG_DATA_HOME/on-harness` on Linux).
+By default, data lives in `.on-harness/` at the repo root during development, or in the OS-standard per-user data directory for packaged desktop builds (`~/Library/Application Support/OnHarness` on macOS, `%APPDATA%\OnHarness` on Windows, `$XDG_DATA_HOME/on-harness` on Linux).

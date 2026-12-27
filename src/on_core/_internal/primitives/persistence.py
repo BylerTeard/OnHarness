@@ -19,7 +19,7 @@ from typing import Literal
 from uuid import uuid4
 
 APP_DIR = ".on-harness"  # checkout-local dir in dev and per-project data
-APP_NAME = "onHarness"  # packaged per-user dir on macOS / Windows
+APP_NAME = "OnHarness"  # packaged per-user dir on macOS / Windows
 XDG_APP_NAME = "on-harness"  # packaged per-user dir on Linux
 CONFIG_NAME = "config.json"
 PERMISSIONS_NAME = "permissions.json"
@@ -57,8 +57,8 @@ def user_dir() -> Path:
     (``python -m on_desktop``, ``python src/main.py``, tests, scripts) and keeps
     its files in ``<repo>/.on-harness``. Packaged builds use the per-user
     platform data directory (never inside the app bundle):
-    - macOS: ``~/Library/Application Support/onHarness``
-    - Windows: ``%APPDATA%\\onHarness``
+    - macOS: ``~/Library/Application Support/OnHarness``
+    - Windows: ``%APPDATA%\\OnHarness``
     - Linux/other: ``$XDG_DATA_HOME/on-harness`` (or ``~/.local/share/on-harness``)
     """
     if not _is_packaged():

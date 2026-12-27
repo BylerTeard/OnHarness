@@ -19,7 +19,7 @@ find_python() {
 }
 
 if ! PY="$(find_python)"; then
-  echo "[onHarness] Python 3.11+ not found. Please install it from https://www.python.org/downloads/"
+  echo "[OnHarness] Python 3.11+ not found. Please install it from https://www.python.org/downloads/"
   if [ -t 0 ]; then
     read -r -p "Press Enter to close..."
   fi
