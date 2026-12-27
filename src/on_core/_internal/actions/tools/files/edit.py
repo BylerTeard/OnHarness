@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import errno
+import os
+import stat
+from pathlib import Path
 
 from ....state.types import ToolCapability
 from .._base import Tool, ToolMode, absolute_path
@@ -159,6 +163,31 @@ EDIT_TOOL = Tool(
 # ---- write ----------------------------------------------------------------
 
 
+def _write_regular_bytes(target: Path, data: bytes) -> None:
+    """Write ``data`` to a regular file without blocking on FIFOs/devices.
+
+    On POSIX, O_NONBLOCK prevents open(2) from blocking on a FIFO, and O_TRUNC
+    is deferred until fstat() confirms the descriptor is a regular file.
+    """
+    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(target, flags, 0o666)
+    except OSError as exc:
+        if exc.errno == errno.ENXIO and not target.is_file():
+            raise ValueError(f"Target exists and is not a regular file: {target}") from exc
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"Target exists and is not a regular file: {target}")
+        os.ftruncate(fd, 0)
+        with os.fdopen(fd, "wb") as handle:
+            fd = -1
+            handle.write(data)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 def write_file(path: str, content: str) -> str:
     """Write a file (overwrite existing content, create parent directories)."""
     if not isinstance(content, str):
@@ -167,7 +196,9 @@ def write_file(path: str, content: str) -> str:
     if target.is_dir():
         raise IsADirectoryError(f"{target} is a directory")
     existed = target.exists()
-    if existed and target.is_file() and "\r" not in content:
+    if existed and not target.is_file():
+        raise ValueError(f"Target exists and is not a regular file: {target}")
+    if existed and "\r" not in content:
         # Preserve CRLF only when the existing file is strictly uniform CRLF
         # and the caller sent pure LF content; mixed files, bare CRs, and
         # explicit CR/CRLF input are written verbatim.
@@ -181,7 +212,7 @@ def write_file(path: str, content: str) -> str:
             if eol == "\r\n":
                 content = content.replace("\n", "\r\n")
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(content.encode("utf-8"))
+    _write_regular_bytes(target, content.encode("utf-8"))
     action = "Wrote" if existed else "Created"
     return f"{action} file successfully: {target}"
 

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import re
+import stat
 from pathlib import Path
 
 _CHUNK_SIZE = 64 * 1024
@@ -37,7 +39,17 @@ def detect_uniform_file_newline(path: Path, *, chunk_size: int = _CHUNK_SIZE) ->
     prev_cr = False
     has_crlf = False
     has_bare_lf = False
-    with path.open("rb") as handle:
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        handle = os.fdopen(fd, "rb")
+        fd = -1
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    with handle:
         while chunk := handle.read(chunk_size):
             if prev_cr:
                 if chunk.startswith(b"\n"):

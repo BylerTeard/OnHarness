@@ -13,6 +13,7 @@ import pytest
 from on_core import Engine
 from on_core._internal.actions.tools.files._line_endings import detect_uniform_file_newline
 from on_core._internal.actions.tools.files.edit import edit_file, write_file
+from on_core._internal.actions.tools.files.grep import grep_files
 from on_core._internal.actions.tools.shell._executor import run_local_shell
 from on_core._internal.actions.tools.web._fetch import (
     MAX_REDIRECTS,
@@ -367,6 +368,42 @@ def test_detect_uniform_file_newline_handles_chunk_boundaries(tmp_path: Path) ->
     no_newlines = tmp_path / "single.txt"
     no_newlines.write_bytes(b"hello")
     assert detect_uniform_file_newline(no_newlines) is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX FIFO semantics")
+def test_grep_and_write_do_not_block_on_fifo_or_non_regular_files(tmp_path: Path) -> None:
+    fifo = tmp_path / "pipe"
+    os.mkfifo(fifo)
+    fifo_link = tmp_path / "pipe_link"
+    fifo_link.symlink_to(fifo)
+    broken = tmp_path / "broken_link"
+    broken.symlink_to(tmp_path / "missing_target")
+
+    regular = tmp_path / "a.txt"
+    regular.write_text("needle line\n", encoding="utf-8")
+    regular_link = tmp_path / "a_link.txt"
+    regular_link.symlink_to(regular)
+
+    # grep skips FIFOs, FIFO symlinks, and broken symlinks when walking a directory.
+    out = grep_files("needle", str(tmp_path))
+    assert "a.txt" in out
+    assert "needle line" in out
+
+    # grep rejects explicit non-regular targets instead of hanging or lying.
+    with pytest.raises(ValueError, match="not a regular file"):
+        grep_files("needle", str(fifo))
+    with pytest.raises(ValueError, match="not a regular file"):
+        grep_files("needle", str(fifo_link))
+
+    # write rejects existing FIFOs and symlinks to FIFOs without blocking.
+    with pytest.raises(ValueError, match="not a regular file"):
+        write_file(str(fifo), "hello")
+    with pytest.raises(ValueError, match="not a regular file"):
+        write_file(str(fifo_link), "hello")
+
+    # write through a symlink to a regular file still works.
+    write_file(str(regular_link), "updated\n")
+    assert regular.read_text(encoding="utf-8") == "updated\n"
 
 
 async def test_large_tool_output_spills_to_outputs_dir(tmp_path: Path) -> None:

@@ -6,9 +6,11 @@ import asyncio
 import fnmatch
 import os
 import re
+import stat
 import threading
 from collections.abc import Iterator
 from pathlib import Path
+from typing import BinaryIO
 
 from ....state.types import ToolCapability
 from .._base import Tool, ToolMode, absolute_path
@@ -26,11 +28,32 @@ GREP_MAX_SEARCH_LINE_CHARS = 1_048_576
 _NOTE_PATH_LIMIT = 5
 
 
+def _open_regular_read(target: Path) -> BinaryIO | None:
+    """Open ``target`` for reading only if it is a regular file.
+
+    On POSIX, O_NONBLOCK ensures a FIFO swapped in after is_file() cannot block
+    in open(2); fstat() verifies the opened descriptor is a regular file.
+    Returns ``None`` when the opened descriptor is not a regular file.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(target, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        handle = os.fdopen(fd, "rb")
+        fd = -1
+        return handle
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 def _iter_files(base: Path, include_hidden: bool = False) -> Iterator[Path]:
-    """Yield files under base (or base itself).
+    """Yield regular files under base (or base itself).
 
     Hidden files/dirs are skipped by default (matching ripgrep); an explicitly
-    named hidden path is still yielded.
+    named hidden path is still yielded. Non-regular entries (FIFOs, sockets,
+    devices, broken symlinks) are skipped so open() cannot block forever.
     """
     if base.is_file():
         yield base
@@ -40,7 +63,10 @@ def _iter_files(base: Path, include_hidden: bool = False) -> Iterator[Path]:
         for name in sorted(filenames):
             if not include_hidden and name.startswith("."):
                 continue
-            yield Path(dirpath) / name
+            candidate = Path(dirpath) / name
+            if not candidate.is_file():
+                continue
+            yield candidate
 
 
 def _files_label(count: int) -> str:
@@ -116,6 +142,9 @@ def grep_files(
     base = absolute_path(path)
     if not base.exists():
         raise FileNotFoundError(f"Search path does not exist: {base}")
+    base_is_dir = base.is_dir()
+    if not base_is_dir and not base.is_file():
+        raise ValueError(f"Search path is not a regular file or directory: {base}")
 
     include_patterns = _expand_braces(include) if include else []
     matches: list[tuple[str, int, str]] = []
@@ -128,7 +157,7 @@ def grep_files(
 
     for target in _iter_files(base):
         if include_patterns:
-            relative_to_base = target.relative_to(base) if base.is_dir() else Path(target.name)
+            relative_to_base = target.relative_to(base) if base_is_dir else Path(target.name)
             if not any(
                 fnmatch.fnmatch(str(relative_to_base), pattern)
                 or fnmatch.fnmatch(target.name, pattern)
@@ -141,7 +170,12 @@ def grep_files(
         # NUL check), and an unreadable tail discards nothing already shown.
         file_matches: list[tuple[int, str]] = []
         try:
-            with target.open("rb") as handle:
+            handle = _open_regular_read(target)
+            if handle is None:
+                if not base_is_dir:
+                    raise ValueError(f"Search path is not a regular file or directory: {base}")
+                continue
+            with handle:
                 for lineno, (line, oversized) in enumerate(
                     iter_file_lines(
                         handle,
