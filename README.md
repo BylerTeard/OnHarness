@@ -16,7 +16,11 @@ Desktop AI agent harness built from scratch in Python. Bring your own model and 
 
 <br>
 
-<img src="docs/assets/home.png" alt="OnHarness desktop app" width="860">
+<img src="docs/assets/demo-app.jpg" alt="OnHarness writing index.html" width="860">
+
+<br>
+
+<img src="docs/assets/demo-result.jpg" alt="Generated pelican bicycle animation" width="860">
 
 </div>
 
