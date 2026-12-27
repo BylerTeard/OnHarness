@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import os
+import sys
 from pathlib import Path
 
 import httpx
@@ -87,6 +90,59 @@ async def test_shell_executor_runs_command_and_times_out(tmp_path: Path) -> None
 
     timed_out = await run_local_shell("sleep 5", tmp_path, timeout_s=1)
     assert timed_out.exit_code is None
+
+
+async def test_shell_executor_spawns_with_devnull_stdin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from on_core._internal.actions.tools.shell import _executor
+
+    spawned: list[dict[str, object]] = []
+
+    async def fake_env() -> dict[str, str]:
+        return {"PATH": os.environ.get("PATH", "")}
+
+    async def fake_spawn(*_args: object, **kwargs: object) -> object:
+        spawned.append(kwargs)
+        return object()
+
+    async def fake_wait(
+        _proc: object, _timeout_s: float, *, spill_path: Path | None = None
+    ) -> _executor.ShellResult:
+        return _executor.ShellResult(output="ok", exit_code=0)
+
+    monkeypatch.setattr(_executor, "shell_environment", fake_env)
+    monkeypatch.setattr(_executor, "wrap_windows_shell", lambda *_args: None)
+    monkeypatch.setattr(_executor.asyncio, "create_subprocess_exec", fake_spawn)
+    monkeypatch.setattr(_executor.asyncio, "create_subprocess_shell", fake_spawn)
+    monkeypatch.setattr(_executor, "_wait_for_process", fake_wait)
+
+    result = await _executor.run_local_shell("echo hi", tmp_path, timeout_s=5)
+
+    assert result.exit_code == 0
+    assert spawned
+    for kwargs in spawned:
+        assert kwargs["stdin"] is asyncio.subprocess.DEVNULL
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX pipe stdin semantics")
+async def test_shell_executor_stdin_does_not_inherit_harness_fd0(tmp_path: Path) -> None:
+    # Point the harness's fd 0 at an open pipe (writer stays open). A child
+    # that inherits fd 0 blocks in read(2); stdin=DEVNULL gets immediate EOF.
+    read_fd, write_fd = os.pipe()
+    saved_stdin = os.dup(0)
+    try:
+        os.dup2(read_fd, 0)
+        result = await run_local_shell("cat", tmp_path, timeout_s=3)
+    finally:
+        os.dup2(saved_stdin, 0)
+        os.close(saved_stdin)
+        os.close(read_fd)
+        os.close(write_fd)
+
+    assert result.timed_out is False
+    assert result.exit_code == 0
+    assert result.output == ""
 
 
 @pytest.mark.parametrize(
