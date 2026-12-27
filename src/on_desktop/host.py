@@ -225,13 +225,19 @@ class DesktopHost:
         self.composer_input: ft.TextField | None = None
         self._persist = bool(persist)
         self._fallback_workspace = fallback_workspace
-        self._startup_warnings: list[str] = [warning for warning in startup_warnings if warning]
+        self._startup_warnings: list[str] = [
+            warning
+            for warning in startup_warnings
+            if warning and not warning.startswith("Shell sandbox ")
+        ]
 
         self._closing = False
         self._page: Page = "chat"
         self._settings_panel = ""
         self._sidebar_open = False
         self._fullscreen = False
+        self._sandbox_installing = False
+        self._sandbox_install_message = ""
         self._activity_ticker: TaskFuture | None = None
         self._picker: ft.FilePicker | None = None
         # Serialize window-level modal dialogs (confirm_tool / ask_user) so
@@ -489,6 +495,8 @@ class DesktopHost:
             "mcp_config_path": format_workspace(self.engine.mcp_config_path),
             "permissions": perms,
             "sandbox": self.engine.status().sandbox,
+            "sandbox_installing": self._sandbox_installing,
+            "sandbox_install_message": self._sandbox_install_message,
         }
         if entry is None or view is None or workspace is None:
             default_conn = next(
@@ -510,7 +518,6 @@ class DesktopHost:
                 ),
                 title="onHarness" if not projects else "New conversation",
                 skills=(),
-                sandbox_enabled=True,
             )
         return UiState(
             **shared,
@@ -538,7 +545,6 @@ class DesktopHost:
             activity=self._activity_snapshot(entry),
             title=entry.title or "New conversation",
             skills=self.engine.skills(workspace),
-            sandbox_enabled=view.sandbox_enabled,
         )
 
     def _on_engine_change(self, domain: str) -> None:
@@ -630,7 +636,10 @@ class DesktopHost:
             self._set_transcript(lambda _t: self.active.transcript)
 
     def after_bind(self) -> None:
-        """First-render follow-up: focus the composer when a project is open."""
+        """First-render follow-up: focus composer and auto-install Windows MXC."""
+        sb = self.engine.status().sandbox
+        if not sb.enabled and sb.installable and not self._sandbox_installing:
+            self.page.run_task(self.install_sandbox)
         if self.configured and self._active_id in self._entries:
             self.page.run_task(self._focus_composer)
 
@@ -736,7 +745,6 @@ class DesktopHost:
                 entry,
                 request.tool_name,
                 request.args,
-                allow_session=request.memorizable,
             ),
             on_ask_user=lambda request: self.ask_user(entry, request),
             on_local_command=lambda text: self._handle_local_command(entry, text),
@@ -891,7 +899,11 @@ class DesktopHost:
         self.page.update()
         await self._center_window()
 
-        self._startup_warnings.extend(await self.engine.start())
+        self._startup_warnings.extend(
+            warning
+            for warning in await self.engine.start()
+            if not warning.startswith("Shell sandbox ")
+        )
 
         for session_id, entry in list(self._entries.items()):
             try:
@@ -1545,19 +1557,6 @@ class DesktopHost:
         self._save_setting_change(self.active)
         self._push(web_search_enabled=bool(enabled))
 
-    def set_sandbox(self, enabled: bool) -> None:
-        if self._closing or self._active_id not in self._entries:
-            return
-        prev_agent = self.session.snapshot().agent_name
-        try:
-            self.session.set_sandbox_enabled(bool(enabled))
-        except ValueError:
-            return
-        view = self.session.snapshot()
-        if view.agent_name != prev_agent:
-            self._save_setting_change(self.active)
-        self._push(sandbox_enabled=view.sandbox_enabled, agent_name=view.agent_name)
-
     async def install_sandbox(
         self,
         on_progress: Callable[[str], None] | None = None,
@@ -1565,26 +1564,54 @@ class DesktopHost:
         """Download and install Windows MXC (wxc-exec.exe) and refresh status."""
         if self._closing:
             return ("Window is closing", True)
+        if self._sandbox_installing:
+            return (self._sandbox_install_message or "Downloading MXC…", False)
+        self._sandbox_installing = True
+        self._sandbox_install_message = "Downloading MXC…"
+        self._push(
+            sandbox_installing=True,
+            sandbox_install_message=self._sandbox_install_message,
+        )
         loop = asyncio.get_running_loop()
         last_pct = -1
 
+        def _update_progress(text: str) -> None:
+            if self._closing:
+                return
+            self._sandbox_install_message = text
+            self._push(sandbox_install_message=text)
+            if on_progress is not None:
+                on_progress(text)
+
         def _report(done: int, total: int) -> None:
             nonlocal last_pct
-            if on_progress is None or self._closing or total <= 0:
+            if self._closing or total <= 0:
                 return
             pct = max(0, min(100, int(done * 100 / total)))
             if pct >= last_pct + 5 or done >= total:
                 last_pct = pct
-                loop.call_soon_threadsafe(on_progress, f"Installing… {pct}%")
+                try:
+                    loop.call_soon_threadsafe(_update_progress, f"Downloading MXC… {pct}%")
+                except RuntimeError:
+                    # Event loop may already be closed if window exited mid-download.
+                    pass
 
         try:
             status = await self.engine.install_shell_sandbox(on_progress=_report)
+            if status.enabled:
+                self._sandbox_install_message = ""
+                return ("MXC installed and ready", False)
+            msg = status.reason or "Installed, but MXC is unavailable on this host"
+            self._sandbox_install_message = msg
+            return (msg, True)
         except Exception as exc:  # noqa: BLE001 - surface network/disk error inline
-            return (f"Install failed: {exc}", True)
-        self._refresh()
-        if status.enabled:
-            return ("MXC installed and ready", False)
-        return (status.reason or "Installed, but MXC is unavailable on this host", True)
+            msg = f"MXC download failed: {exc}"
+            self._sandbox_install_message = msg
+            return (msg, True)
+        finally:
+            self._sandbox_installing = False
+            if not self._closing:
+                self._refresh()
 
     def set_session_connection(
         self,
@@ -1884,10 +1911,8 @@ class DesktopHost:
         entry: _SessionEntry,
         name: str,
         args: dict[str, object],
-        *,
-        allow_session: bool = True,
     ) -> str:
-        """Ask the user to approve a tool call (deny, allow_once, or allow_session)."""
+        """Ask the user to approve a tool call (deny or allow_once)."""
         async with self._modal_lock:
             previous_phase = entry.activity_phase
             self._update_activity(
@@ -1919,7 +1944,6 @@ class DesktopHost:
                 name=name,
                 args=args,
                 workspace=Path(view.workspace),
-                allow_session=allow_session,
                 on_decision=resolve,
             )
             self.page.show_dialog(dialog)

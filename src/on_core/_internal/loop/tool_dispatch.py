@@ -23,7 +23,6 @@ from ..guards.permissions import (
     ShellRule,
     decide_permission,
     default_shell_rules,
-    session_allow_key,
 )
 from ..input.messages import Messages, append_tool_result
 from ..primitives.sandbox import sandbox_status
@@ -48,26 +47,18 @@ def _decide_current_permission(
     *,
     approval_mode: ApprovalMode,
 ) -> PermissionDecision:
-    """Single loop-side evaluation path used before and inside confirm_lock."""
+    """Single loop-side evaluation path used by tool authorization."""
     sb = sandbox_status()
-    sandbox_active = bool(sb.enabled and session.sandbox_enabled)
-    if sandbox_active:
-        sandbox_reason = ""
-    elif not session.sandbox_enabled:
-        sandbox_reason = "disabled for this session"
-    else:
-        sandbox_reason = sb.reason or "unavailable on this host"
     return decide_permission(
         tool,
         tool_args,
         workspace=session.workspace,
         mode=approval_mode,
         shell_rules=_active_shell_rules(session),
-        session_allows=session.session_allows,
         web_search_enabled=session.web_search_enabled,
         workspace_is_resolved=True,
-        sandbox_active=sandbox_active,
-        sandbox_reason=sandbox_reason,
+        sandbox_active=bool(sb.enabled),
+        sandbox_reason="" if sb.enabled else (sb.reason or "unavailable on this host"),
     )
 
 
@@ -309,7 +300,7 @@ async def process_one_tool_call(
     return tool_call_id, result
 
 
-_DIRECT_DENY_STAGES = frozenset({"feature_gate", "mode_gate", "workspace_gate"})
+_DIRECT_DENY_STAGES = frozenset({"feature_gate", "mode_gate", "sandbox_gate", "workspace_gate"})
 
 
 def _format_deny(tool_name: str, decision: PermissionDecision) -> str:
@@ -342,18 +333,8 @@ async def authorize_tool_call(
     if decision.result is ToolPermission.ALLOW:
         return None
 
-    # 4. CONFIRM: serialize confirmation per session and re-check policy
-    #    inside the lock so an "allow_session" granted by an earlier parallel
-    #    call immediately allows waiting calls without prompting again.
+    # 4. CONFIRM: serialize confirmation prompts per session.
     async with session.confirm_lock:
-        decision = _decide_current_permission(
-            session, tool, tool_args, approval_mode=approval_mode
-        )
-        if decision.result is ToolPermission.DENY:
-            return _format_deny(tool.name, decision)
-        if decision.result is ToolPermission.ALLOW:
-            return None
-
         try:
             user_choice = await bridge.confirm(
                 name,
@@ -361,20 +342,12 @@ async def authorize_tool_call(
                 reason=decision.reason,
                 stage=decision.stage,
                 rule_id=decision.rule_id,
-                memorizable=decision.memorizable,
             )
         except Exception as exc:
             return f"Error: {type(exc).__name__}: {exc}"
         if user_choice is True or user_choice == "allow_once":
             return None
-        if user_choice != "allow_session":
-            return "The user declined this tool call. Consider another approach or ask the user."
-
-        if decision.memorizable and session.on_session_allow is not None:
-            key = session_allow_key(tool, tool_args, session.workspace)
-            if key is not None:
-                session.on_session_allow(key)
-        return None
+        return "The user declined this tool call. Consider another approach or ask the user."
 
 
 _TYPE_CHECKS: dict[str, tuple[str, tuple[type, ...]]] = {

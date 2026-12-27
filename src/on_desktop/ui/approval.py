@@ -518,9 +518,9 @@ def approval_content(
     if name == "shell":
         sections.append(
             _warning(
-                "Runs directly in the local shell; this command can access "
-                "files outside the workspace.",
-                palette.red,
+                "Runs in the sandboxed shell (writes limited to workspace and "
+                "temp dirs; reads and network allowed).",
+                palette.yellow,
                 palette,
             )
         )

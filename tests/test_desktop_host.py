@@ -666,7 +666,7 @@ def test_fixed_platform_typography_and_legacy_font_family_ignored() -> None:
     assert theme.text_theme.body_medium.font_family_fallback == UI_FONT_FALLBACK
 
 
-async def test_desktop_host_trust_mode_gated_by_sandbox(
+async def test_desktop_host_build_mode_gated_by_sandbox(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -697,35 +697,28 @@ async def test_desktop_host_trust_mode_gated_by_sandbox(
             await host._open_session(ws)
             host.active.draft = False
             host.active.title = "Saved"
-            host.set_agent("trust")
-            assert host.session.snapshot().agent_name == "confirm"
-            assert host._snapshot().agent_name == "confirm"
+            assert host.session.snapshot().agent_name == "plan"
+            host.set_agent("build")
+            assert host.session.snapshot().agent_name == "plan"
+            assert host._snapshot().agent_name == "plan"
             assert not (root / "sessions").exists()
 
-            # Once sandbox becomes available, trust is selectable and persisted.
+            # Once sandbox becomes available, build is selectable and persisted.
             monkeypatch.setattr(
                 session_orchestrator,
                 "sandbox_status",
                 lambda: SandboxStatus(enabled=True, backend="mxc"),
             )
-            host.set_agent("trust")
-            assert host.session.snapshot().agent_name == "trust"
+            host.set_agent("build")
+            assert host.session.snapshot().agent_name == "build"
             assert (root / "sessions").exists()
-            # Disabling sandbox reverts to confirm and persists the downgrade.
-            host.set_sandbox(False)
-            assert host.session.snapshot().sandbox_enabled is False
-            assert host.session.snapshot().agent_name == "confirm"
-            snap = host._snapshot()
-            assert snap.sandbox_enabled is False
-            assert snap.agent_name == "confirm"
         finally:
             await host._shutdown()
 
-    # Reopening with an active sandbox confirms the downgrade to confirm was persisted.
     async with Engine(root) as engine:
         restored = engine.restore_sessions()
         assert len(restored.sessions) == 1
-        assert restored.sessions[0].session.snapshot().agent_name == "confirm"
+        assert restored.sessions[0].session.snapshot().agent_name == "build"
         await restored.sessions[0].session.close()
 
 
@@ -735,23 +728,186 @@ def test_mode_lock_hint_all_sandbox_states() -> None:
     from on_desktop.ui.theme import build_palette
 
     palette = build_palette("dark")
-    sb_on = _describe_sandbox(palette, SandboxStatus(enabled=True, backend="mxc"), True)
-    sb_off = _describe_sandbox(palette, SandboxStatus(enabled=True, backend="mxc"), False)
+    sb_on = _describe_sandbox(palette, SandboxStatus(enabled=True, backend="mxc"))
     sb_installable = _describe_sandbox(
         palette,
         SandboxStatus(enabled=False, reason="not installed", installable=True),
-        True,
     )
     sb_unavail = _describe_sandbox(
         palette,
         SandboxStatus(enabled=False, reason="unsupported", installable=False),
-        True,
     )
 
-    assert _mode_lock_hint("trust", sb_on) is None
-    assert _mode_lock_hint("trust", sb_off) == "Requires shell sandbox · turn on below"
-    assert _mode_lock_hint("trust", sb_installable) == "Requires shell sandbox · install MXC below"
-    assert _mode_lock_hint("trust", sb_unavail) == "Requires shell sandbox · unavailable"
-    for sb in (sb_on, sb_off, sb_installable, sb_unavail):
-        assert _mode_lock_hint("confirm", sb) is None
+    assert _mode_lock_hint("build", sb_on) is None
+    assert (
+        _mode_lock_hint("build", sb_installable, installing=True)
+        == "Requires shell sandbox · downloading MXC…"
+    )
+    assert _mode_lock_hint("build", sb_installable) == "Requires shell sandbox · install MXC below"
+    assert _mode_lock_hint("build", sb_unavail) == "Requires shell sandbox · unavailable"
+    for sb in (sb_on, sb_installable, sb_unavail):
         assert _mode_lock_hint("plan", sb) is None
+
+
+async def test_desktop_host_auto_installs_windows_sandbox_on_bind(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from on_core._internal.primitives import sandbox as _sandbox
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    root = tmp_path / "desktop"
+    install_calls = 0
+
+    monkeypatch.setattr(
+        _sandbox,
+        "sandbox_status",
+        lambda: _sandbox.SandboxStatus(enabled=False, reason="MXC not installed", installable=True),
+    )
+
+    async def fake_install(*, on_progress=None):
+        nonlocal install_calls
+        install_calls += 1
+        if on_progress is not None:
+            on_progress(50, 100)
+            on_progress(100, 100)
+        return views.SandboxStatusOutput(enabled=True, backend="mxc")
+
+    async with Engine(root) as engine:
+        monkeypatch.setattr(engine, "install_shell_sandbox", fake_install)
+        host = DesktopHost(
+            FakePage(),  # type: ignore[arg-type]
+            engine,
+            DesktopConfig(),
+            root / "desktop.json",
+            fallback_workspace=ws,
+        )
+        try:
+            await host.mount()
+            host.after_bind()
+            await asyncio.sleep(0.05)
+            assert install_calls == 1
+            assert host._sandbox_installing is False
+        finally:
+            await host._shutdown()
+
+
+async def test_desktop_host_dedups_sandbox_startup_warning(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    root = tmp_path / "desktop"
+    async with Engine(root) as engine:
+        host = DesktopHost(
+            FakePage(),  # type: ignore[arg-type]
+            engine,
+            DesktopConfig(),
+            root / "desktop.json",
+            startup_warnings=[
+                "Shell sandbox unavailable (missing). Only plan mode is available.",
+                "Skipped corrupt session abc",
+            ],
+            fallback_workspace=ws,
+        )
+        try:
+            assert host._startup_warnings == ["Skipped corrupt session abc"]
+        finally:
+            await host._shutdown()
+
+
+async def test_desktop_host_install_sandbox_shutdown_and_retry_stress(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Closing mid-download raises zero errors; failed downloads allow clean retry."""
+    import threading
+    import time
+
+    from on_core._internal.primitives import sandbox as _sandbox
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    root = tmp_path / "desktop"
+    monkeypatch.setattr(
+        _sandbox,
+        "sandbox_status",
+        lambda: _sandbox.SandboxStatus(enabled=False, reason="MXC not installed", installable=True),
+    )
+
+    # 1. Shutdown while background download thread is still reporting progress.
+    started = threading.Event()
+    release = threading.Event()
+    install_calls = 0
+
+    async def hanging_install(*, on_progress=None):
+        nonlocal install_calls
+        install_calls += 1
+
+        def worker():
+            started.set()
+            release.wait(timeout=3.0)
+            if on_progress is not None:
+                for pct in (25, 50, 100):
+                    on_progress(pct, 100)
+
+        await asyncio.to_thread(worker)
+        return views.SandboxStatusOutput(enabled=True, backend="mxc")
+
+    async with Engine(root) as engine:
+        monkeypatch.setattr(engine, "install_shell_sandbox", hanging_install)
+        host = DesktopHost(
+            FakePage(),  # type: ignore[arg-type]
+            engine,
+            DesktopConfig(),
+            root / "desktop.json",
+            fallback_workspace=ws,
+        )
+        await host.mount()
+        t1 = asyncio.create_task(host.install_sandbox())
+        t2 = asyncio.create_task(host.install_sandbox())
+        await asyncio.sleep(0.02)
+        assert started.is_set()
+        # Concurrent call short-circuits cleanly without double-installing.
+        r2 = await t2
+        assert r2[1] is False
+        assert install_calls == 1
+        # Closing while download is running completes without RuntimeError.
+        await host._shutdown()
+        release.set()
+        time.sleep(0.02)
+        await asyncio.wait_for(t1, timeout=2.0)
+
+    # 2. Failed download resets state so Retry succeeds cleanly.
+    attempts = 0
+
+    async def flaky_install(*, on_progress=None):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OSError("network offline")
+        if on_progress is not None:
+            on_progress(100, 100)
+        return views.SandboxStatusOutput(enabled=True, backend="mxc")
+
+    async with Engine(tmp_path / "desktop2") as engine:
+        monkeypatch.setattr(engine, "install_shell_sandbox", flaky_install)
+        host = DesktopHost(
+            FakePage(),  # type: ignore[arg-type]
+            engine,
+            DesktopConfig(),
+            tmp_path / "desktop2" / "desktop.json",
+            fallback_workspace=ws,
+        )
+        try:
+            await host.mount()
+            msg1, err1 = await host.install_sandbox()
+            assert err1 is True and "network offline" in msg1
+            assert host._sandbox_installing is False
+            assert "network offline" in host._sandbox_install_message
+
+            msg2, err2 = await host.install_sandbox()
+            assert err2 is False and "ready" in msg2.lower()
+            assert host._sandbox_installing is False
+            assert host._sandbox_install_message == ""
+        finally:
+            await host._shutdown()

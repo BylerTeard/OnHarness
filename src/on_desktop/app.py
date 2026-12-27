@@ -32,6 +32,63 @@ from .ui.topbar import TopBarView
 from .ui.transcript_view import TranscriptView
 
 
+def _sandbox_notice_bar(
+    palette,
+    *,
+    sandbox,
+    installing: bool,
+    message: str,
+    on_retry,
+) -> ft.Container:
+    """Compact status bar shown while the OS shell sandbox is unavailable."""
+    installable = bool(getattr(sandbox, "installable", False))
+    reason = str(getattr(sandbox, "reason", "") or "Shell sandbox unavailable")
+    accent = palette.accent if installing else palette.yellow
+    bg = ft.Colors.with_opacity(0.10, accent)
+
+    if installing:
+        leading: ft.Control = ft.ProgressRing(width=13, height=13, stroke_width=2, color=accent)
+        text = f"{message or 'Downloading MXC…'} · Plan mode only until ready"
+    else:
+        leading = ft.Icon(ft.Icons.WARNING_AMBER_ROUNDED, size=15, color=accent)
+        detail = (message or reason) if installable else reason
+        text = f"{detail} · Plan mode only"
+
+    controls: list[ft.Control] = [
+        leading,
+        ft.Text(
+            text,
+            size=palette.fs(11.5),
+            color=palette.text,
+            expand=True,
+            max_lines=1,
+            overflow=ft.TextOverflow.ELLIPSIS,
+        ),
+    ]
+    if installable and not installing:
+        controls.append(
+            ft.TextButton(
+                "Retry",
+                style=ft.ButtonStyle(
+                    color=palette.accent,
+                    padding=ft.Padding.symmetric(horizontal=10, vertical=2),
+                    text_style=ft.TextStyle(size=palette.fs(11.5), weight=ft.FontWeight.W_600),
+                ),
+                on_click=lambda _e: on_retry(),
+            )
+        )
+    return ft.Container(
+        bgcolor=bg,
+        border=ft.Border.only(bottom=ft.BorderSide(1, ft.Colors.with_opacity(0.25, accent))),
+        padding=ft.Padding.symmetric(horizontal=16, vertical=6),
+        content=ft.Row(
+            controls,
+            spacing=8,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        ),
+    )
+
+
 @ft.component
 def App(host: DesktopHost):
     ui, set_ui = ft.use_state(host.snapshot)
@@ -155,9 +212,9 @@ def App(host: DesktopHost):
             on_reload_mcp=host.reload_mcp,
             permissions=ui.permissions,
             sandbox=ui.sandbox,
-            sandbox_enabled=ui.sandbox_enabled,
-            on_sandbox=host.set_sandbox,
-            on_install_sandbox=host.install_sandbox,
+            sandbox_installing=ui.sandbox_installing,
+            sandbox_install_message=ui.sandbox_install_message,
+            on_install_sandbox=lambda: host.page.run_task(host.install_sandbox),
             on_save_permissions=host.save_permissions,
             on_reload_permissions=host.reload_permissions,
             on_preview_shell_permission=host.preview_shell_permission,
@@ -212,6 +269,7 @@ def App(host: DesktopHost):
     # to the sidebar edge instead of centering it in the main area.
     # Explicit list[ft.Control]: list is invariant, so an inferred
     # list[Container | Column] would not match the controls parameter.
+    sandbox_missing = ui.sandbox is not None and not bool(getattr(ui.sandbox, "enabled", False))
     main_controls: list[ft.Control] = [
         TopBarView(
             palette,
@@ -227,6 +285,19 @@ def App(host: DesktopHost):
             on_open_settings=(None if page == "settings" else host.open_settings),
             on_new_session=lambda: new_chat(None),
             macos_inset=macos_inset,
+        ),
+        *(
+            [
+                _sandbox_notice_bar(
+                    palette,
+                    sandbox=ui.sandbox,
+                    installing=ui.sandbox_installing,
+                    message=ui.sandbox_install_message,
+                    on_retry=lambda: host.page.run_task(host.install_sandbox),
+                )
+            ]
+            if sandbox_missing
+            else []
         ),
         ft.Container(content=content, expand=True),
         # Hidden, not unmounted: the composer draft survives a trip through
@@ -271,8 +342,7 @@ def App(host: DesktopHost):
                 tasks_expanded=tasks_expanded,
                 on_toggle_tasks=toggle_tasks_expanded,
                 sandbox=ui.sandbox,
-                sandbox_enabled=ui.sandbox_enabled,
-                on_sandbox=host.set_sandbox,
+                sandbox_installing=ui.sandbox_installing,
                 on_open_sandbox_settings=open_sandbox_settings,
                 on_select_workspace=new_chat,
                 on_open_workspace=pick_workspace,
@@ -348,7 +418,11 @@ def main() -> None:
         # launch never auto-opens or tracks a default project.
         fallback_workspace = Path.home()
 
-        startup_warnings = list(await engine.start())
+        startup_warnings = [
+            warning
+            for warning in await engine.start()
+            if not warning.startswith("Shell sandbox ")
+        ]
         restored, warnings = load_restored(engine, fallback_workspace)
         warnings = [*startup_warnings, *warnings]
         host = DesktopHost(

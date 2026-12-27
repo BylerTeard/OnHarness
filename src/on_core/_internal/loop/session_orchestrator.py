@@ -117,8 +117,6 @@ class SessionSnapshotInternal:
     checklist: tuple[ChecklistItemInternal, ...] = ()
     # Currently running background tasks owned by this session.
     tasks: tuple[TaskSnapshot, ...] = ()
-    # Per-session toggle for the OS shell sandbox (effective only when available).
-    sandbox_enabled: bool = True
 
 
 _NO_MODEL_CONNECTION_MESSAGE = "No model connection is configured; add a connection in Settings."
@@ -369,23 +367,7 @@ class SessionOrchestrator:
 
         self.reasoning_effort = EFFORT_DEFAULT
         self.web_search_enabled = WEB_SEARCH_DEFAULT_ENABLED
-        self.sandbox_enabled = True
-
-        if requested_agent and requested_agent in self._agent_profiles:
-            if (
-                self._agent_profiles[requested_agent].approval is ApprovalMode.TRUST
-                and not self._sandbox_gate_state()[0]
-                and "confirm" in self._agent_profiles
-            ):
-                self._agent_name = "confirm"
-            else:
-                self._agent_name = requested_agent
-        elif "confirm" in self._agent_profiles:
-            self._agent_name = "confirm"
-        else:
-            self._agent_name = next(iter(self._agent_profiles))
-        # In-memory exact (tool_name, target) approvals for this session only.
-        self.session_allows: set[tuple[str, str]] = set()
+        self._agent_name = self._select_initial_agent(requested_agent)
 
         initial_window = self._resolved_context_window()
         if restored_messages:
@@ -404,6 +386,21 @@ class SessionOrchestrator:
                 tool_schema_tokens=tool_schema_tokens,
             )
 
+    def _select_initial_agent(self, requested: str) -> str:
+        """Pick the startup agent, clamping build -> plan when sandbox is unavailable."""
+        sb_enabled = sandbox_status().enabled
+        profiles = self._agent_profiles
+        if requested in profiles:
+            needs_sandbox = profiles[requested].approval is ApprovalMode.BUILD
+            if needs_sandbox and not sb_enabled and "plan" in profiles:
+                return "plan"
+            return requested
+        if "build" in profiles and sb_enabled:
+            return "build"
+        if "plan" in profiles:
+            return "plan"
+        return next(iter(profiles))
+
     def _init_tool_view(self) -> None:
         """Build the narrow session view passed to session-aware tools."""
         self._tool_view = SessionToolView(
@@ -418,7 +415,6 @@ class SessionOrchestrator:
             user_skills_dir=self._user_skills_dir,
             tasks=self._tasks,
             on_task_claimed=self._on_task_claimed if self._tasks is not None else None,
-            sandbox_enabled=lambda: self.sandbox_enabled,
         )
 
     def _init_runtime(self) -> None:
@@ -427,8 +423,7 @@ class SessionOrchestrator:
         self._bridge_bound = False
         self._lifecycle_state: Literal["created", "started", "closed"] = "created"
         self._operation_depth = 0
-        # Serialize CONFIRM permission prompts within a session so parallel
-        # calls re-evaluate freshly granted session allows before prompting.
+        # Serialize confirmation dialogs within a session.
         self.confirm_lock = asyncio.Lock()
         self._tasks: TaskRegistry | None = (
             TaskRegistry(
@@ -884,11 +879,7 @@ class SessionOrchestrator:
             await self._tasks.cancel_all()
 
     def clear_conversation(self) -> None:
-        """Clear history, checklist, background tasks, and session scratch outputs.
-
-        Session-scoped tool allows stay on the session; clearing only the
-        conversation does not revoke approvals already bound to this session.
-        """
+        """Clear history, checklist, background tasks, and session scratch outputs."""
         self._turn_queue.discard_background()
         if self._tasks is not None:
             self._tasks.cancel_all_nowait()
@@ -912,23 +903,15 @@ class SessionOrchestrator:
             self._emit_notice(note)
             return result
 
-    def _sandbox_gate_state(self) -> tuple[bool, str]:
-        """Return ``(active, reason)`` for whether the shell sandbox enforces writes."""
-        sb = sandbox_status()
-        if sb.enabled and self.sandbox_enabled:
-            return True, ""
-        if not self.sandbox_enabled:
-            return False, "disabled for this session"
-        return False, sb.reason or "unavailable on this host"
-
     def switch_agent(self, name: str) -> None:
         """Switch the active profile; every built-in agent shares one template."""
         if name not in self._agent_profiles:
             available = ", ".join(self._agent_profiles)
             raise ValueError(f"unknown agent '{name}'; available: {available}")
-        if self._agent_profiles[name].approval is ApprovalMode.TRUST:
-            active, reason = self._sandbox_gate_state()
-            if not active:
+        if self._agent_profiles[name].approval is ApprovalMode.BUILD:
+            sb = sandbox_status()
+            if not sb.enabled:
+                reason = sb.reason or "unavailable on this host"
                 raise ValueError(
                     f"cannot switch to '{name}' mode without an active shell sandbox ({reason})"
                 )
@@ -951,19 +934,6 @@ class SessionOrchestrator:
         if not isinstance(enabled, bool):
             raise ValueError("enabled must be a boolean")
         self.web_search_enabled = enabled
-
-    def set_sandbox_enabled(self, enabled: bool) -> None:
-        """Enable/disable the OS shell sandbox for this session."""
-        if not isinstance(enabled, bool):
-            raise ValueError("enabled must be a boolean")
-        self.sandbox_enabled = enabled
-        if (
-            not enabled
-            and self._agent.approval is ApprovalMode.TRUST
-            and "confirm" in self._agent_profiles
-        ):
-            self._agent_name = "confirm"
-            self._emit_notice("Switched to confirm mode because shell sandbox was turned off.")
 
     def set_connection(
         self,
@@ -1134,7 +1104,6 @@ class SessionOrchestrator:
             connection_name=connection_name,
             checklist=self._checklist,
             tasks=self._tasks.running() if self._tasks is not None else (),
-            sandbox_enabled=self.sandbox_enabled,
         )
 
     def context_usage(self) -> UsageSnapshot:
@@ -1196,15 +1165,14 @@ class SessionOrchestrator:
     def _render_agent_status(self, agent: AgentProfile | None = None) -> str:
         """Environment and policy metadata injected before each request."""
         sb = sandbox_status()
-        if sb.enabled and self.sandbox_enabled:
+        if sb.enabled:
             sandbox_label = (
                 f"{sb.backend} (shell writes limited to cwd and temp dirs; "
                 "reads and network allowed)"
             )
-        elif sb.enabled:
-            sandbox_label = "off (disabled for this session; shell can write outside cwd)"
         else:
-            sandbox_label = "off (unavailable; shell can write outside cwd)"
+            detail = sb.reason or "unavailable"
+            sandbox_label = f"off ({detail}; plan mode only)"
         active_tasks = (
             tuple(
                 f"{item.id} [{item.kind}] {item.status}: {_short_task_label(item.label)}"
@@ -1238,10 +1206,6 @@ class SessionOrchestrator:
     @property
     def approval_mode(self) -> ApprovalMode:
         return self._agent.approval
-
-    @property
-    def on_session_allow(self) -> Callable[[tuple[str, str]], None] | None:
-        return self._remember_session_allows if self.parent_id is None else None
 
     # ------------------------------------------------------------------
     # Session help for tool effects
@@ -1281,13 +1245,6 @@ class SessionOrchestrator:
             )
         except TimeoutError:
             return None
-
-    # ------------------------------------------------------------------
-    # Session-owned state used by global policy hooks
-    # ------------------------------------------------------------------
-
-    def _remember_session_allows(self, key: tuple[str, str]) -> None:
-        self.session_allows.add(key)
 
     # ------------------------------------------------------------------
     # Child session coordination

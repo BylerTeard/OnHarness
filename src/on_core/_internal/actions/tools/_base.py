@@ -75,8 +75,6 @@ class SessionToolView:
     # Optional hook invoked when a tool claims/cancels a task by id so any
     # queued automatic completion notification can be discarded immediately.
     on_task_claimed: Callable[[str], None] | None = None
-    # Dynamic reader for the session's shell sandbox toggle (defaults on).
-    sandbox_enabled: Callable[[], bool] | None = None
 
 
 @dataclass(frozen=True)
@@ -90,7 +88,7 @@ class Tool:
     # True when func takes a keyword-only ``view: SessionToolView`` parameter.
     needs_view: bool = False
     # Risk class read by the permission decision engine (READ / WRITE / EXEC).
-    # Defaults to EXEC (fail-closed): denied in plan, asks in confirm.
+    # Defaults to EXEC (fail-closed): denied in plan, asks in build.
     capability: ToolCapability = ToolCapability.EXEC
     # True for tools gated by the session's web_search_enabled toggle.
     requires_web: bool = False

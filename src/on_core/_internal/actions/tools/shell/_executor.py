@@ -466,18 +466,17 @@ async def run_local_shell(
     *,
     spill_path: Path | None = None,
     writable_roots: Sequence[Path] | None = None,
-    sandbox_enabled: bool = True,
 ) -> ShellResult:
-    """Run one command in the local shell (wrapped with the shell sandbox when active).
+    """Run one command in the local shell (always sandboxed when available).
 
     ``writable_roots`` defaults to ``(cwd,)``; callers pass the session
     workspace so a custom ``workdir`` cannot widen sandbox writes.
 
     - **Windows**: wrapped with MXC (``wxc-exec.exe --config-env``) when
-      available and ``sandbox_enabled`` is true, otherwise runs via COMSPEC.
+      available, otherwise runs via COMSPEC.
     - **POSIX**: runs non-interactive ``bash -c`` via ``_shell_argv()``,
       wrapped with macOS Seatbelt (``sandbox-exec``) or Linux Bubblewrap
-      (``bwrap``) when available and enabled.
+      (``bwrap``) when available.
     """
     # start_new_session makes the shell a session leader, so timeout/Stop
     # can kill the whole process group; on Windows, _kill_process_group
@@ -493,21 +492,17 @@ async def run_local_shell(
         "start_new_session": (sys.platform != "win32"),
     }
 
-    # --- Windows shell execution (optional MXC ProcessContainer sandbox) ---
+    # --- Windows shell execution (MXC ProcessContainer sandbox) ---
     if sys.platform == "win32":
-        wrapped = wrap_windows_shell(command, cwd, roots, enabled=sandbox_enabled)
+        wrapped = wrap_windows_shell(command, cwd, roots)
         if wrapped is not None:
             argv, extra_env = wrapped
             kwargs["env"] = {**env, **extra_env}
             proc = await asyncio.create_subprocess_exec(*argv, **kwargs)
         else:
             proc = await asyncio.create_subprocess_shell(command, **kwargs)
-    # --- POSIX shell execution (optional macOS Seatbelt / Linux bwrap sandbox) ---
+    # --- POSIX shell execution (macOS Seatbelt / Linux bwrap sandbox) ---
     else:
-        argv = wrap_command(
-            _shell_argv(command, env),
-            roots,
-            enabled=sandbox_enabled,
-        )
+        argv = wrap_command(_shell_argv(command, env), roots)
         proc = await asyncio.create_subprocess_exec(*argv, **kwargs)
     return await _wait_for_process(proc, timeout_s, spill_path=spill_path)

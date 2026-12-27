@@ -293,10 +293,19 @@ async def test_read_only_calls_run_concurrently_and_keep_emitted_order(
     assert tool_contents == [f"read:{name}.txt" for name in names]
 
 
-async def test_mutating_tools_stay_serial_when_emitted_together(tmp_path: Path) -> None:
+async def test_mutating_tools_stay_serial_when_emitted_together(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from dataclasses import replace
 
     from on_core._internal.actions.tools.files.edit import WRITE_TOOL
+    from on_core._internal.loop import session_orchestrator, tool_dispatch
+    from on_core._internal.primitives.sandbox import SandboxStatus
+
+    active_sb = lambda: SandboxStatus(enabled=True, backend="seatbelt")  # noqa: E731
+    monkeypatch.setattr(session_orchestrator, "sandbox_status", active_sb)
+    monkeypatch.setattr(tool_dispatch, "sandbox_status", active_sb)
 
     ws = tmp_path / "ws"
     ws.mkdir()
@@ -462,7 +471,7 @@ async def test_shell_parallel_opt_in_runs_concurrently_and_default_stays_serial(
         runtime.tools["shell"] = replace(SHELL_TOOL, func=slow_shell)
         runtime.llm_client = fake
         await session.start()
-        session.switch_agent("trust")
+        session.switch_agent("build")
         try:
             assert await session.submit("parallel") == "parallel done"
             assert peak == 2
@@ -879,7 +888,7 @@ async def test_system_prompt_stays_frozen_after_start_and_agent_switch(
 
         engine.save_memory(views.MemoryInput(content="remember beta"))
         engine.delete_memory(engine.memories()[0].id)
-        session.switch_agent("trust")
+        session.switch_agent("build")
         assert runtime._messages.messages[0]["content"] == created_prompt
         assert "remember alpha" in created_prompt
         assert "remember beta" not in created_prompt
@@ -984,7 +993,7 @@ async def test_mid_turn_agent_switch_keeps_running_turn_approval_mode(
             "function": {"name": name, "arguments": json.dumps(args)},
         }
 
-    # --- Direction 1: plan -> trust mid-turn ---
+    # --- Direction 1: plan -> build mid-turn ---
     async with Engine(data_dir=tmp_path / "d1") as engine:
         engine.save_connection(views.ConnectionInput(name="c", api_key="k", default_model="m"))
         session = engine.create_session(ws)
@@ -992,11 +1001,11 @@ async def test_mid_turn_agent_switch_keeps_running_turn_approval_mode(
         runtime.tools["shell"] = replace(SHELL_TOOL, func=fake_shell)
         switched = False
 
-        def switch_to_trust(_msgs: list[dict[str, object]]) -> None:
+        def switch_to_build(_msgs: list[dict[str, object]]) -> None:
             nonlocal switched
             if not switched:
                 switched = True
-                session.switch_agent("trust")
+                session.switch_agent("build")
 
         fake = FakeLLM(
             [
@@ -1021,7 +1030,7 @@ async def test_mid_turn_agent_switch_keeps_running_turn_approval_mode(
                     {"prompt_tokens": 80, "completion_tokens": 5},
                     "stop",
                 ),
-                # Turn 2 (starts in trust): write + shell succeed.
+                # Turn 2 (starts in build): write + shell succeed.
                 (
                     {
                         "role": "assistant",
@@ -1040,14 +1049,14 @@ async def test_mid_turn_agent_switch_keeps_running_turn_approval_mode(
                     "stop",
                 ),
             ],
-            on_call=switch_to_trust,
+            on_call=switch_to_build,
         )
         runtime.llm_client = fake
         session.switch_agent("plan")
         await session.start()
         try:
             assert await session.submit("turn 1") == "turn 1 done"
-            assert session.snapshot().agent_name == "trust"
+            assert session.snapshot().agent_name == "build"
             assert not blocked_file.exists()
             assert shell_runs == []
             turn1_tool_msgs = [
@@ -1062,7 +1071,7 @@ async def test_mid_turn_agent_switch_keeps_running_turn_approval_mode(
         finally:
             await session.close()
 
-    # --- Direction 2: trust -> plan mid-turn ---
+    # --- Direction 2: build -> plan mid-turn ---
     shell_runs.clear()
     async with Engine(data_dir=tmp_path / "d2") as engine:
         engine.save_connection(views.ConnectionInput(name="c", api_key="k", default_model="m"))
@@ -1079,7 +1088,7 @@ async def test_mid_turn_agent_switch_keeps_running_turn_approval_mode(
 
         fake2 = FakeLLM(
             [
-                # Turn 1 (started in trust): write + shell still run despite mid-turn switch.
+                # Turn 1 (started in build): write + shell still run despite mid-turn switch.
                 (
                     {
                         "role": "assistant",
@@ -1122,7 +1131,7 @@ async def test_mid_turn_agent_switch_keeps_running_turn_approval_mode(
             on_call=switch_to_plan,
         )
         runtime.llm_client = fake2
-        session.switch_agent("trust")
+        session.switch_agent("build")
         await session.start()
         try:
             assert await session.submit("rev 1") == "rev 1 done"
@@ -1138,8 +1147,15 @@ async def test_mid_turn_agent_switch_keeps_running_turn_approval_mode(
 
 async def test_mid_turn_compaction_preserves_turn_agent_in_reinjected_status(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Mid-turn compaction re-injects the turn's snapshotted approval_mode, not the live switch."""
+    from on_core._internal.loop import session_orchestrator, tool_dispatch
+    from on_core._internal.primitives.sandbox import SandboxStatus
+
+    active_sb = lambda: SandboxStatus(enabled=True, backend="seatbelt")  # noqa: E731
+    monkeypatch.setattr(session_orchestrator, "sandbox_status", active_sb)
+    monkeypatch.setattr(tool_dispatch, "sandbox_status", active_sb)
     ws = tmp_path / "ws"
     ws.mkdir()
     readable = ws / "info.txt"
@@ -1161,7 +1177,7 @@ async def test_mid_turn_compaction_preserves_turn_agent_in_reinjected_status(
             nonlocal switched
             if not switched:
                 switched = True
-                session.switch_agent("confirm")
+                session.switch_agent("build")
 
         fake = FakeLLM(
             [
@@ -1216,7 +1232,7 @@ async def test_mid_turn_compaction_preserves_turn_agent_in_reinjected_status(
                     {"prompt_tokens": 180, "completion_tokens": 10},
                     "stop",
                 ),
-                # Turn 2 (now confirm): write succeeds.
+                # Turn 2 (now build): write succeeds.
                 (
                     {
                         "role": "assistant",
@@ -1238,7 +1254,7 @@ async def test_mid_turn_compaction_preserves_turn_agent_in_reinjected_status(
                     "tool_calls",
                 ),
                 (
-                    {"role": "assistant", "content": "confirm turn finished"},
+                    {"role": "assistant", "content": "build turn finished"},
                     {"prompt_tokens": 220, "completion_tokens": 5},
                     "stop",
                 ),
@@ -1250,7 +1266,7 @@ async def test_mid_turn_compaction_preserves_turn_agent_in_reinjected_status(
         await session.start()
         try:
             assert await session.submit("inspect") == "plan turn finished"
-            assert session.snapshot().agent_name == "confirm"
+            assert session.snapshot().agent_name == "build"
             assert not blocked_after_compact.exists()
 
             # Request index 2 is step 2 right after compaction summary (index 1).
@@ -1262,26 +1278,26 @@ async def test_mid_turn_compaction_preserves_turn_agent_in_reinjected_status(
             ]
             assert status_msgs
             assert "approval_mode: plan" in status_msgs[-1]
-            assert "approval_mode: confirm" not in status_msgs[-1]
+            assert "approval_mode: build" not in status_msgs[-1]
 
-            # Turn 2 sees confirm in status and allows in-workspace write.
-            assert await session.submit("now write") == "confirm turn finished"
+            # Turn 2 sees build in status and allows in-workspace write.
+            assert await session.submit("now write") == "build turn finished"
             assert allowed_next_turn.read_text(encoding="utf-8") == "ok"
             turn2_status = [
                 str(m.get("content", ""))
                 for m in fake.requests[4]
                 if "<agent status>" in str(m.get("content", ""))
             ]
-            assert turn2_status and "approval_mode: confirm" in turn2_status[-1]
+            assert turn2_status and "approval_mode: build" in turn2_status[-1]
         finally:
             await session.close()
 
 
-async def test_mid_turn_sandbox_disable_still_gates_trust_turn_shell(
+async def test_mid_turn_sandbox_loss_denies_build_turn_shell_and_write(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Turning off the sandbox mid-trust-turn immediately gates shell while next turn is confirm."""
+    """Losing the sandbox mid-build-turn immediately denies non-READ tools."""
     from dataclasses import replace
 
     from on_core._internal.actions.tools.shell.shell import SHELL_TOOL
@@ -1289,6 +1305,7 @@ async def test_mid_turn_sandbox_disable_still_gates_trust_turn_shell(
     from on_core._internal.primitives.sandbox import SandboxStatus
 
     active_sb = lambda: SandboxStatus(enabled=True, backend="seatbelt")  # noqa: E731
+    down_sb = lambda: SandboxStatus(enabled=False, reason="sandbox missing")  # noqa: E731
     monkeypatch.setattr(session_orchestrator, "sandbox_status", active_sb)
     monkeypatch.setattr(tool_dispatch, "sandbox_status", active_sb)
 
@@ -1296,28 +1313,23 @@ async def test_mid_turn_sandbox_disable_still_gates_trust_turn_shell(
     ws.mkdir()
     written = ws / "ok.txt"
     shell_runs: list[str] = []
-    confirm_prompts: list[tuple[str, str, str, bool]] = []
 
     async def fake_shell(command: str, timeout: int = 120000, mode: str = "serial", *, view) -> str:
         shell_runs.append(command)
         return f"ran:{command}"
-
-    async def on_confirm(req: views.ConfirmRequest) -> str:
-        confirm_prompts.append((req.tool_name, req.stage, req.rule_id, req.memorizable))
-        return "deny"
 
     async with Engine(data_dir=tmp_path / "d_sb") as engine:
         engine.save_connection(views.ConnectionInput(name="c", api_key="k", default_model="m"))
         session = engine.create_session(ws)
         runtime = session._session_orchestrator
         runtime.tools["shell"] = replace(SHELL_TOOL, func=fake_shell)
-        disabled = False
+        dropped = False
 
-        def disable_sandbox(_msgs: list[dict[str, object]]) -> None:
-            nonlocal disabled
-            if not disabled:
-                disabled = True
-                session.set_sandbox_enabled(False)
+        def drop_sandbox(_msgs: list[dict[str, object]]) -> None:
+            nonlocal dropped
+            if not dropped:
+                dropped = True
+                monkeypatch.setattr(tool_dispatch, "sandbox_status", down_sb)
 
         fake = FakeLLM(
             [
@@ -1355,17 +1367,15 @@ async def test_mid_turn_sandbox_disable_still_gates_trust_turn_shell(
                     "stop",
                 ),
             ],
-            on_call=disable_sandbox,
+            on_call=drop_sandbox,
         )
         runtime.llm_client = fake
-        session.switch_agent("trust")
-        await session.start(on_confirm=on_confirm)
+        session.switch_agent("build")
+        await session.start()
         try:
             assert await session.submit("run") == "done"
-            assert session.snapshot().agent_name == "confirm"
-            assert written.read_text(encoding="utf-8") == "ok"
+            assert not written.exists()
             assert shell_runs == []
-            assert confirm_prompts == [("shell", "sandbox_gate", "sandbox.inactive_confirm", False)]
         finally:
             await session.close()
 

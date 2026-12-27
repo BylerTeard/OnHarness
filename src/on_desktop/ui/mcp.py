@@ -281,7 +281,7 @@ def McpPanel(
             meta=(f"{len(servers)} configured" if servers else ""),
             description=(
                 "Enabling a server trusts it to run tool calls automatically in "
-                "Confirm and Trust modes (no per-call prompt; not OS-sandboxed). "
+                "Build mode (no per-call prompt; not OS-sandboxed). "
                 "MCP calls are denied in Plan mode."
             ),
             actions=top_actions,
@@ -490,7 +490,7 @@ def McpPanel(
                                     set_enabled_val,
                                 ),
                                 ft.Text(
-                                    "Auto-runs in Confirm & Trust (not sandboxed)",
+                                    "Auto-runs in Build (not sandboxed)",
                                     size=palette.fs(11),
                                     color=palette.text_tertiary,
                                 ),

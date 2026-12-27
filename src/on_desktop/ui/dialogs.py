@@ -139,29 +139,16 @@ def build_approval_dialog(
     args: dict[str, object],
     workspace: Path,
     on_decision: Callable[[str], None],
-    allow_session: bool = True,
 ) -> ft.AlertDialog:
-    """Build the tool confirmation modal (Deny / Allow for session / Allow once)."""
+    """Build the tool confirmation modal (Deny / Allow once)."""
     actions: list[ft.Control] = [
-        _outlined_button(palette, "Deny", lambda _e: on_decision("deny"), subtle=True)
-    ]
-    # Core marks non-memorizable confirmations (memory_write/host actions) so
-    # hide the session-wide option to match policy.
-    if allow_session:
-        actions.append(
-            _outlined_button(
-                palette,
-                "Allow for session",
-                lambda _e: on_decision("allow_session"),
-            )
-        )
-    actions.append(
+        _outlined_button(palette, "Deny", lambda _e: on_decision("deny"), subtle=True),
         _filled_button(
             palette,
             "Allow once",
             lambda _e: on_decision("allow_once"),
-        )
-    )
+        ),
+    ]
     return _modal_dialog(
         palette,
         title=approval_title(name),

@@ -25,7 +25,7 @@ def test_session_archive_round_trip_and_validation(tmp_path: Path) -> None:
     archive = SessionArchive(
         session_id="a" * 32,
         workspace=tmp_path,
-        agent="confirm",
+        agent="build",
         messages=(
             {"role": "system", "content": "sys"},
             {"role": "user", "content": "hi"},
@@ -147,4 +147,4 @@ async def test_closed_session_becomes_inert_tombstone(tmp_path: Path) -> None:
         with pytest.raises(RuntimeError, match="closed"):
             session.set_reasoning_effort("high")
         with pytest.raises(RuntimeError, match="closed"):
-            session.switch_agent("trust")
+            session.switch_agent("build")

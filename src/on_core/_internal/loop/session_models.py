@@ -132,11 +132,6 @@ def decode_archive(raw: Mapping[str, object]) -> SessionArchive:
         raise SessionArchiveError("workspace must be a non-empty string")
     if not isinstance(agent, str) or not agent:
         raise SessionArchiveError("agent must be a non-empty string")
-    # Normalize legacy mode names at the persistence boundary.
-    if agent in ("edit", "ask", "guarded"):
-        agent = "confirm"
-    elif agent in ("auto", "build"):
-        agent = "trust"
 
     raw_messages = raw.get("messages")
     if not isinstance(raw_messages, list) or not raw_messages:
@@ -153,7 +148,6 @@ def decode_archive(raw: Mapping[str, object]) -> SessionArchive:
     except ValueError as exc:
         raise SessionArchiveError(f"checklist: {exc}") from exc
 
-    # Legacy `session_allows` fields are ignored; approvals are now in-memory only.
     raw_conn_name = raw.get("connection_name", "")
     conn_name = raw_conn_name.strip() if isinstance(raw_conn_name, str) else ""
     raw_model = raw.get("model", "")

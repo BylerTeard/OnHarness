@@ -11,14 +11,15 @@ sibling modules so macOS, Linux, and Windows logic never interleave:
 
 All enabled backends enforce the same contract: reads and network stay allowed,
 while shell writes are restricted to the session workspace and temp
-directories. Set ``ON_HARNESS_SANDBOX=off`` to disable globally.
+directories. There is no disable toggle: when a backend is available it is
+always applied.
 """
 
 from __future__ import annotations
 
-import os
 import platform
 import sys
+import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,7 +33,6 @@ from ._sandbox_windows import MXC_CONFIG_ENV_VAR, WXC_EXEC_ENV_VAR, mxc_request
 
 __all__ = [
     "MXC_CONFIG_ENV_VAR",
-    "SANDBOX_ENV_VAR",
     "WXC_EXEC_ENV_VAR",
     "SandboxStatus",
     "bwrap_args",
@@ -40,16 +40,15 @@ __all__ = [
     "install_windows_sandbox",
     "mxc_request",
     "sandbox_status",
+    "sandbox_warning",
     "seatbelt_profile",
     "wrap_command",
     "wrap_windows_shell",
 ]
 
-SANDBOX_ENV_VAR = "ON_HARNESS_SANDBOX"
-_DISABLE_VALUES = frozenset({"off", "0", "false", "no"})
-
-_cached_status: SandboxStatus | None = None
-_cached_executable: str | None = None
+_CACHE_LOCK = threading.Lock()
+_INSTALL_LOCK = threading.Lock()
+_cached_probe: tuple[SandboxStatus, str | None] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,9 +63,6 @@ class SandboxStatus:
 
 def _probe_platform() -> tuple[SandboxStatus, str | None]:
     """Probe the active OS backend once and return ``(status, executable)``."""
-    if os.environ.get(SANDBOX_ENV_VAR, "").strip().lower() in _DISABLE_VALUES:
-        return SandboxStatus(enabled=False, reason=f"Disabled by {SANDBOX_ENV_VAR}"), None
-
     # --- macOS: Seatbelt (/usr/bin/sandbox-exec) ---
     if sys.platform == "darwin":
         ok, reason, exe = _macos.probe_seatbelt()
@@ -95,19 +91,25 @@ def _probe_platform() -> tuple[SandboxStatus, str | None]:
     return SandboxStatus(enabled=False, reason=f"Unsupported OS ({os_name})"), None
 
 
+def _current_probe() -> tuple[SandboxStatus, str | None]:
+    """Return the atomic ``(status, executable)`` probe snapshot."""
+    global _cached_probe
+    with _CACHE_LOCK:
+        if _cached_probe is None:
+            _cached_probe = _probe_platform()
+        return _cached_probe
+
+
 def sandbox_status() -> SandboxStatus:
     """Return the cached shell sandbox status, probing once on first call."""
-    global _cached_status, _cached_executable
-    if _cached_status is None:
-        _cached_status, _cached_executable = _probe_platform()
-    return _cached_status
+    return _current_probe()[0]
 
 
 def clear_sandbox_cache() -> None:
-    """Clear the cached probe result (for tests)."""
-    global _cached_status, _cached_executable
-    _cached_status = None
-    _cached_executable = None
+    """Clear the cached probe result (for tests and post-install re-probe)."""
+    global _cached_probe
+    with _CACHE_LOCK:
+        _cached_probe = None
 
 
 def install_windows_sandbox(
@@ -117,9 +119,24 @@ def install_windows_sandbox(
     """Install standalone ``wxc-exec.exe`` on Windows and re-probe availability."""
     if sys.platform != "win32":
         raise RuntimeError("MXC shell sandbox installation is only supported on Windows.")
-    _windows.install_wxc_exec(on_progress=on_progress)
-    clear_sandbox_cache()
-    return sandbox_status()
+    with _INSTALL_LOCK:
+        _windows.install_wxc_exec(on_progress=on_progress)
+        clear_sandbox_cache()
+        return sandbox_status()
+
+
+def sandbox_warning(status: SandboxStatus | None = None) -> str:
+    """Return a concise startup warning when no shell sandbox is active, else ``""``."""
+    current = sandbox_status() if status is None else status
+    if current.enabled:
+        return ""
+    detail = current.reason or "unavailable on this host"
+    if current.installable:
+        return (
+            f"Shell sandbox is not installed ({detail}). "
+            "Configuring MXC; plan mode only until ready."
+        )
+    return f"Shell sandbox unavailable ({detail}). Only plan mode is available."
 
 
 # ---------------------------------------------------------------------------
@@ -130,19 +147,17 @@ def install_windows_sandbox(
 def wrap_command(
     argv: Sequence[str],
     writable_dirs: Sequence[Path | str],
-    *,
-    enabled: bool = True,
 ) -> tuple[str, ...]:
-    """Wrap POSIX ``argv`` with the active sandbox, or return unchanged when off."""
-    if not enabled:
+    """Wrap POSIX ``argv`` with the active sandbox, or return unchanged when unavailable."""
+    status, exe = _current_probe()
+    if not status.enabled:
         return tuple(argv)
-    status = sandbox_status()
-    if not status.enabled or not _cached_executable:
-        return tuple(argv)
+    if not exe:
+        raise RuntimeError("shell sandbox is marked enabled but has no executable")
     if status.backend == "seatbelt":
-        return _macos.wrap_seatbelt(_cached_executable, argv, writable_dirs)
+        return _macos.wrap_seatbelt(exe, argv, writable_dirs)
     if status.backend == "bwrap":
-        return _linux.wrap_bwrap(_cached_executable, argv, writable_dirs)
+        return _linux.wrap_bwrap(exe, argv, writable_dirs)
     return tuple(argv)
 
 
@@ -156,17 +171,16 @@ def wrap_windows_shell(
     cwd: Path | str,
     writable_dirs: Sequence[Path | str],
     *,
-    enabled: bool = True,
     comspec: str | None = None,
 ) -> tuple[tuple[str, ...], dict[str, str]] | None:
-    """Return ``(argv, extra_env)`` for Windows MXC, or ``None`` when off/unavailable."""
-    if not enabled:
+    """Return ``(argv, extra_env)`` for Windows MXC, or ``None`` when unavailable."""
+    status, exe = _current_probe()
+    if not status.enabled or status.backend != "mxc":
         return None
-    status = sandbox_status()
-    if not status.enabled or status.backend != "mxc" or not _cached_executable:
-        return None
+    if not exe:
+        raise RuntimeError("MXC shell sandbox is marked enabled but has no executable")
     return _windows.wrap_mxc(
-        _cached_executable,
+        exe,
         command,
         cwd,
         writable_dirs,

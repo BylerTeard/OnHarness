@@ -17,6 +17,7 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import urllib.request
 import zipfile
@@ -369,23 +370,86 @@ def _find_wxc_entry(zf: zipfile.ZipFile, arch: str, source_label: object) -> str
     raise RuntimeError(f"{target_suffix!r} not found in {source_label}")
 
 
+_VERIFY_TIMEOUT_S = 15.0
+_VERIFY_PATH_ENV = "ON_HARNESS_VERIFY_PATH"
+_VERIFY_PS_SCRIPT = (
+    "$s = Get-AuthenticodeSignature -LiteralPath $env:ON_HARNESS_VERIFY_PATH; "
+    "@{ Status = [string]$s.Status; Subject = [string]$s.SignerCertificate.Subject } "
+    "| ConvertTo-Json -Compress"
+)
+
+
+def _has_microsoft_cn(subject: str) -> bool:
+    """Return True only when an exact ``CN=Microsoft Corporation`` RDN is present."""
+    return any(
+        part.strip().lower() == "cn=microsoft corporation"
+        for part in re.split(r',(?=(?:[^"]*"[^"]*")*[^"]*$)', subject)
+    )
+
+
+def verify_wxc_signature(path: Path) -> None:
+    """Verify a Windows Authenticode signature issued to Microsoft Corporation."""
+    ps_exe = shutil.which("powershell.exe") or shutil.which("powershell")
+    if ps_exe is None:
+        raise RuntimeError(
+            "PowerShell is required to verify wxc-exec.exe Authenticode signature"
+        )
+    env = {**os.environ, _VERIFY_PATH_ENV: str(path)}
+    try:
+        completed = subprocess.run(
+            [ps_exe, "-NoProfile", "-NonInteractive", "-Command", _VERIFY_PS_SCRIPT],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=_VERIFY_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"Failed to verify wxc-exec.exe signature: {exc}") from exc
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "").strip()
+        raise RuntimeError(f"wxc-exec.exe signature check failed: {detail or 'unknown error'}")
+    try:
+        payload: Any = json.loads((completed.stdout or "").strip())
+    except ValueError as exc:
+        raise RuntimeError("Invalid JSON from Authenticode signature check") from exc
+    status = str(payload.get("Status") or "") if isinstance(payload, dict) else ""
+    subject = str(payload.get("Subject") or "") if isinstance(payload, dict) else ""
+    if status != "Valid" or not _has_microsoft_cn(subject):
+        raise RuntimeError(
+            f"wxc-exec.exe signature rejected (status={status!r}, subject={subject!r})"
+        )
+
+
 def _extract_entry_atomic(
     zf: zipfile.ZipFile,
     entry_name: str,
     output_path: Path,
     *,
     on_progress: Callable[[int, int], None] | None = None,
+    verify_signature: bool = False,
 ) -> Path:
-    """Stream one ZIP member to a temp file (verifying CRC32) and swap atomically."""
+    """Stream one ZIP member to a unique ``.exe`` temp file, verify, and swap atomically."""
     info = zf.getinfo(entry_name)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_out = output_path.with_suffix(".exe.tmp")
+    tmp_path: Path | None = None
     try:
-        with zf.open(info, "r") as src, tmp_out.open("wb") as dst:
-            _copy_stream(src, dst, info.file_size, on_progress=on_progress)
-        os.replace(tmp_out, output_path)
+        with tempfile.NamedTemporaryFile(
+            dir=output_path.parent,
+            prefix=f".{output_path.stem}-",
+            suffix=".tmp.exe",
+            delete=False,
+        ) as dst:
+            tmp_path = Path(dst.name)
+            with zf.open(info, "r") as src:
+                _copy_stream(src, dst, info.file_size, on_progress=on_progress)
+        if verify_signature:
+            verify_wxc_signature(tmp_path)
+        os.replace(tmp_path, output_path)
     except BaseException:
-        tmp_out.unlink(missing_ok=True)
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
         raise
     return output_path
 
@@ -396,6 +460,7 @@ def extract_wxc_exec(
     output_path: Path,
     *,
     on_progress: Callable[[int, int], None] | None = None,
+    verify_signature: bool = False,
 ) -> Path:
     """Extract only ``<arch>/wxc-exec.exe`` from ``zip_path`` into ``output_path``."""
     with zipfile.ZipFile(zip_path, "r") as zf:
@@ -404,6 +469,7 @@ def extract_wxc_exec(
             _find_wxc_entry(zf, arch, zip_path),
             output_path,
             on_progress=on_progress,
+            verify_signature=verify_signature,
         )
 
 
@@ -417,16 +483,24 @@ def install_wxc_exec(
 ) -> Path:
     """Install standalone ``wxc-exec.exe`` using HTTP Range partial ZIP fetch.
 
-    Falls back to a full-archive download only when the server/proxy does not
-    support HTTP ``Range`` requests (HTTP 206).
+    On Windows, verifies the Microsoft Authenticode signature before replacing
+    ``output_path``. Falls back to a full-archive download only when the
+    server/proxy does not support HTTP ``Range`` requests (HTTP 206).
     """
     target_path = (output_path or default_wxc_install_path()).expanduser().resolve()
     target_arch = arch or detect_windows_arch()
+    should_verify = sys.platform == "win32"
     if zip_path is not None:
         local_zip = zip_path.expanduser().resolve()
         if not local_zip.is_file():
             raise FileNotFoundError(f"Zip file not found: {local_zip}")
-        return extract_wxc_exec(local_zip, target_arch, target_path, on_progress=on_progress)
+        return extract_wxc_exec(
+            local_zip,
+            target_arch,
+            target_path,
+            on_progress=on_progress,
+            verify_signature=should_verify,
+        )
 
     _tag, download_url, size = _resolve_mxc_asset_url(version)
     if probed := _probe_range_support(download_url):
@@ -441,6 +515,7 @@ def install_wxc_exec(
                 _find_wxc_entry(zf, target_arch, final_url),
                 target_path,
                 on_progress=on_progress,
+                verify_signature=should_verify,
             )
 
     # Fallback when a proxy strips HTTP Range support.
@@ -449,7 +524,12 @@ def install_wxc_exec(
         req = urllib.request.Request(download_url, headers={"User-Agent": _USER_AGENT})
         with urllib.request.urlopen(req, timeout=120) as resp, temp_zip.open("wb") as dst:
             _copy_stream(resp, dst, size, on_progress=on_progress)
-        return extract_wxc_exec(temp_zip, target_arch, target_path)
+        return extract_wxc_exec(
+            temp_zip,
+            target_arch,
+            target_path,
+            verify_signature=should_verify,
+        )
 
 
 # ---------------------------------------------------------------------------

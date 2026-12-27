@@ -35,19 +35,14 @@ from .widgets import kbd_badge, provider_logo
 # Agent menu icons; mode behavior stays model-facing in <agent status> rather
 # than being explained in the UI. Unknown names fall back cleanly.
 _AGENT_ICONS: dict[str, ft.IconData] = {
-    "trust": ft.Icons.FAST_FORWARD_ROUNDED,
-    "confirm": ft.Icons.RULE_ROUNDED,
+    "build": ft.Icons.BUILD_ROUNDED,
     "plan": ft.Icons.LOCK_OUTLINE_ROUNDED,
 }
 
 _AGENT_HINTS: dict[str, tuple[tuple[str, str], tuple[str, str]]] = {
-    "trust": (
+    "build": (
         ("Built-in read/write", "base"),
-        ("Run shell (rules)", "base"),
-    ),
-    "confirm": (
-        ("Built-in read/write", "base"),
-        ("Ask shell", "base"),
+        ("Sandboxed shell (rules)", "base"),
     ),
     "plan": (
         ("Built-in read", "base"),
@@ -74,70 +69,29 @@ _COMPACT_EFFORT_LABELS: dict[str, str] = {
     "max": "Max",
 }
 
-_MENU_OUTER_BORDER = 2
-_MENU_FRAME_PAD = 6
-_MENU_CARD_BORDER = 1
-
-
 @dataclass(frozen=True, slots=True)
 class _SandboxDisplay:
-    available: bool
-    installable: bool
     on: bool
-    color: str
-    badge: str
-    detail: str
+    installable: bool
+    backend_label: str
     reason: str
-    frame_bg: str
-    frame_hover: str
-    frame_border: str
-    card_border: str
 
 
 def _describe_sandbox(
-    palette: Palette,
+    _palette: Palette,
     sandbox: Any | None,
-    sandbox_enabled: bool,
 ) -> _SandboxDisplay:
-    """Resolve visual tokens and labels for the session's shell sandbox state."""
-    available = bool(sandbox is not None and getattr(sandbox, "enabled", False))
+    """Resolve display labels for the host shell sandbox state."""
+    on = bool(sandbox is not None and getattr(sandbox, "enabled", False))
     installable = bool(sandbox is not None and getattr(sandbox, "installable", False))
-    on = available and bool(sandbox_enabled)
     raw_backend = str(getattr(sandbox, "backend", "") or "").strip()
+    backend_label = "MXC" if raw_backend.lower() == "mxc" else raw_backend.title()
     reason = str(getattr(sandbox, "reason", "") or "").strip()
-
-    if on:
-        backend = "MXC" if raw_backend.lower() == "mxc" else raw_backend.title()
-        badge = f"On · {backend}" if backend else "On"
-        detail = "Limits shell writes to project & tmp"
-        color = palette.green
-        colors = (
-            ("#11241c", "#173025", "#2fa36a", "#214233")
-            if palette.is_dark
-            else ("#eaf7f0", "#ddf2e7", "#63bf91", "#c5e6d5")
-        )
-    else:
-        badge = "Off" if available else ("Not installed" if installable else "Unavailable")
-        detail = "Shell can write outside project"
-        color = palette.yellow
-        colors = (
-            ("#261e11", "#312615", "#b88a32", "#42341c")
-            if palette.is_dark
-            else ("#fdf5e6", "#f8ebd0", "#dfb05c", "#eedab2")
-        )
-    frame_bg, frame_hover, frame_border, card_border = colors
     return _SandboxDisplay(
-        available=available,
-        installable=installable,
         on=on,
-        color=color,
-        badge=badge,
-        detail=detail,
+        installable=installable,
+        backend_label=backend_label,
         reason=reason,
-        frame_bg=frame_bg,
-        frame_hover=frame_hover,
-        frame_border=frame_border,
-        card_border=card_border,
     )
 
 
@@ -249,70 +203,17 @@ def _toggle_chip(
     )
 
 
-def _framed_slice(
-    content: ft.Control,
+def _mode_lock_hint(
+    name: str,
+    sb: _SandboxDisplay,
     *,
-    width: int,
-    frame_bg: str,
-    frame_border: str,
-    top: bool = False,
-    bottom: bool = False,
-    inner_pad_top: int = 0,
-    inner_pad_bottom: int = 0,
-) -> ft.Container:
-    """Wrap one PopupMenuItem slice in the outer sandbox border and tinted bezel."""
-    outer_radius = (
-        ft.BorderRadius.only(
-            top_left=12 if top else 0,
-            top_right=12 if top else 0,
-            bottom_left=12 if bottom else 0,
-            bottom_right=12 if bottom else 0,
-        )
-        if (top or bottom)
-        else None
-    )
-    inner_radius = (
-        ft.BorderRadius.only(
-            top_left=10 if top else 0,
-            top_right=10 if top else 0,
-            bottom_left=10 if bottom else 0,
-            bottom_right=10 if bottom else 0,
-        )
-        if (top or bottom)
-        else None
-    )
-    return ft.Container(
-        width=width,
-        bgcolor=frame_border,
-        border_radius=outer_radius,
-        padding=ft.Padding.only(
-            left=_MENU_OUTER_BORDER,
-            right=_MENU_OUTER_BORDER,
-            top=_MENU_OUTER_BORDER if top else 0,
-            bottom=_MENU_OUTER_BORDER if bottom else 0,
-        ),
-        animate=HOVER_ANIM,
-        content=ft.Container(
-            bgcolor=frame_bg,
-            border_radius=inner_radius,
-            padding=ft.Padding.only(
-                left=_MENU_FRAME_PAD,
-                right=_MENU_FRAME_PAD,
-                top=inner_pad_top,
-                bottom=inner_pad_bottom,
-            ),
-            animate=HOVER_ANIM,
-            content=content,
-        ),
-    )
-
-
-def _mode_lock_hint(name: str, sb: _SandboxDisplay) -> str | None:
+    installing: bool = False,
+) -> str | None:
     """Return the lock hint for a mode unavailable under the current sandbox state."""
-    if name != "trust" or sb.on:
+    if name != "build" or sb.on:
         return None
-    if sb.available:
-        return "Requires shell sandbox · turn on below"
+    if installing:
+        return "Requires shell sandbox · downloading MXC…"
     if sb.installable:
         return "Requires shell sandbox · install MXC below"
     return "Requires shell sandbox · unavailable"
@@ -325,23 +226,25 @@ def _ModeMenu(
     agent_names: tuple[str, ...],
     agent_name: str,
     sandbox: Any | None,
-    sandbox_enabled: bool,
+    sandbox_installing: bool,
     locked: bool,
     compact: bool,
     on_agent: Callable[[str], None],
-    on_sandbox: Callable[[bool], None] | None,
     on_open_sandbox_settings: Callable[[], None] | None,
 ):
-    """Approval-mode selector framed by the live shell-sandbox status bezel."""
+    """Approval-mode selector with a quiet sandbox status footer."""
     hovered_agent, set_hovered_agent = ft.use_state("")
     hovered_sandbox, set_hovered_sandbox = ft.use_state(False)
 
     popup_bg = palette.surface_raised if palette.is_dark else palette.surface
-    menu_width = max(348, round(360 * palette.font_scale))
-    sb = _describe_sandbox(palette, sandbox, sandbox_enabled)
-    can_toggle = sb.available and on_sandbox is not None
-    can_install = (not sb.available) and sb.installable and on_open_sandbox_settings is not None
-    sandbox_interactive = can_toggle or can_install
+    menu_width = max(324, round(336 * palette.font_scale))
+    sb = _describe_sandbox(palette, sandbox)
+    can_install = (
+        (not sb.on)
+        and sb.installable
+        and (not sandbox_installing)
+        and on_open_sandbox_settings is not None
+    )
 
     def clear_hover() -> None:
         set_hovered_agent("")
@@ -349,11 +252,10 @@ def _ModeMenu(
 
     def mode_item(idx: int, name: str) -> ft.PopupMenuItem:
         active = name == agent_name
-        lock_hint = _mode_lock_hint(name, sb)
+        lock_hint = _mode_lock_hint(name, sb, installing=sandbox_installing)
         mode_locked = lock_hint is not None
         row_hovered = (not mode_locked) and hovered_agent == name
         is_first = idx == 0
-        is_last = idx == len(agent_names) - 1
 
         def on_row_hover(event: object, n: str = name) -> None:
             if _hover_on(event):
@@ -364,12 +266,12 @@ def _ModeMenu(
 
         muted_fg = ft.Colors.with_opacity(0.45, palette.text_tertiary)
         row_bg = (
-            popup_bg
+            ft.Colors.TRANSPARENT
             if mode_locked
             else (
                 palette.accent_soft
                 if active
-                else (palette.surface_hover if row_hovered else popup_bg)
+                else (palette.surface_hover if row_hovered else ft.Colors.TRANSPARENT)
             )
         )
         icon_color = (
@@ -396,7 +298,6 @@ def _ModeMenu(
                 ft.Text(
                     lock_hint,
                     size=palette.fs(10.5),
-                    weight=ft.FontWeight.W_400,
                     color=ft.Colors.with_opacity(0.65, palette.text_tertiary),
                     max_lines=1,
                     overflow=ft.TextOverflow.ELLIPSIS,
@@ -416,7 +317,6 @@ def _ModeMenu(
                 cell = ft.Text(
                     text,
                     size=palette.fs(10.5),
-                    weight=ft.FontWeight.W_400,
                     color=fg,
                     max_lines=1,
                     no_wrap=True,
@@ -432,6 +332,7 @@ def _ModeMenu(
                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
                 )
             )
+
         row_controls: list[ft.Control] = [
             ft.Row(
                 [
@@ -448,155 +349,121 @@ def _ModeMenu(
         elif active:
             row_controls.append(ft.Icon(ft.Icons.CHECK_ROUNDED, size=15, color=palette.accent))
 
-        item_height = 54 if (parts or lock_hint) else 40
-        row_radius = (
-            ft.BorderRadius.only(
-                top_left=8 if is_first else 0,
-                top_right=8 if is_first else 0,
-                bottom_left=8 if is_last else 0,
-                bottom_right=8 if is_last else 0,
-            )
-            if (is_first or is_last)
-            else None
-        )
-        card_radius = (
-            ft.BorderRadius.only(
-                top_left=9 if is_first else 0,
-                top_right=9 if is_first else 0,
-                bottom_left=9 if is_last else 0,
-                bottom_right=9 if is_last else 0,
-            )
-            if (is_first or is_last)
-            else None
-        )
-        row_inner = ft.Container(
-            height=item_height - (0 if is_first else 1),
-            padding=ft.Padding.symmetric(horizontal=11),
-            bgcolor=row_bg,
-            border_radius=row_radius,
-            alignment=ft.Alignment.CENTER_LEFT,
-            animate=HOVER_ANIM,
-            on_hover=(None if mode_locked else on_row_hover),
-            content=ft.Row(
-                row_controls,
-                spacing=8,
-                vertical_alignment=ft.CrossAxisAlignment.CENTER,
-            ),
-        )
-        card_body: ft.Control = (
-            row_inner
-            if is_first
-            else ft.Column(
-                [
-                    ft.Container(height=1, bgcolor=ft.Colors.with_opacity(0.6, palette.border)),
-                    row_inner,
-                ],
-                spacing=0,
-                tight=True,
-                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
-            )
-        )
-        card_slice = ft.Container(
-            bgcolor=sb.card_border,
-            border_radius=card_radius,
-            padding=ft.Padding.only(
-                left=_MENU_CARD_BORDER,
-                right=_MENU_CARD_BORDER,
-                top=_MENU_CARD_BORDER if is_first else 0,
-                bottom=_MENU_CARD_BORDER if is_last else 0,
-            ),
-            animate=HOVER_ANIM,
-            content=card_body,
-        )
-        total_height = (
-            (_MENU_OUTER_BORDER + _MENU_FRAME_PAD + _MENU_CARD_BORDER if is_first else 0)
-            + item_height
-            + (_MENU_CARD_BORDER if is_last else 0)
-        )
+        row_height = 54 if (parts or lock_hint) else 40
+        pad_top = 6 if is_first else 2
+        pad_bottom = 2 if is_first else 6
         return ft.PopupMenuItem(
             key=f"agent-menu-item-{name}",
-            height=total_height,
+            height=pad_top + row_height + pad_bottom,
             padding=0,
             disabled=mode_locked,
             tooltip=lock_hint,
-            content=_framed_slice(
-                card_slice,
-                width=menu_width,
-                frame_bg=sb.frame_bg,
-                frame_border=sb.frame_border,
-                top=is_first,
-                inner_pad_top=_MENU_FRAME_PAD if is_first else 0,
-            ),
             on_click=None if mode_locked else (lambda _e, n=name: (clear_hover(), on_agent(n))),
+            content=ft.Container(
+                width=menu_width,
+                padding=ft.Padding.only(left=6, right=6, top=pad_top, bottom=pad_bottom),
+                content=ft.Container(
+                    height=row_height,
+                    padding=ft.Padding.symmetric(horizontal=11),
+                    bgcolor=row_bg,
+                    border_radius=8,
+                    alignment=ft.Alignment.CENTER_LEFT,
+                    animate=HOVER_ANIM,
+                    on_hover=(None if mode_locked else on_row_hover),
+                    content=ft.Row(
+                        row_controls,
+                        spacing=8,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                ),
+            ),
         )
 
-    # --- Sandbox footer bar integrated into the bottom of the outer frame ---
-    sandbox_row_controls: list[ft.Control] = [
-        ft.Icon(ft.Icons.TERMINAL_ROUNDED, size=17, color=sb.color),
-        ft.Column(
-            [
-                ft.Row(
-                    [
-                        ft.Text(
-                            "Shell sandbox",
-                            size=palette.fs(12),
-                            weight=ft.FontWeight.W_600,
-                            color=palette.text,
-                        ),
-                        ft.Container(
-                            content=ft.Text(
-                                sb.badge,
-                                size=palette.fs(10),
-                                weight=ft.FontWeight.W_600,
-                                color=sb.color,
-                            ),
-                            bgcolor=ft.Colors.with_opacity(0.14, sb.color),
-                            border_radius=999,
-                            padding=ft.Padding.symmetric(horizontal=6, vertical=1),
-                        ),
-                    ],
-                    spacing=6,
-                    tight=True,
-                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                ),
-                ft.Text(
-                    sb.detail,
-                    size=palette.fs(10.5),
-                    weight=ft.FontWeight.W_400,
-                    color=palette.text_tertiary,
-                    max_lines=1,
-                    overflow=ft.TextOverflow.ELLIPSIS,
-                ),
-            ],
-            spacing=2,
-            tight=True,
-            expand=True,
-        ),
-    ]
-    if can_toggle:
-        sandbox_row_controls.append(
-            ft.Icon(
-                ft.Icons.TOGGLE_ON_ROUNDED if sb.on else ft.Icons.TOGGLE_OFF_ROUNDED,
-                size=24,
-                color=sb.color,
-            )
+    # --- Quiet sandbox footer (neutral when active, amber only when missing) ---
+    if sb.on:
+        footer_bg = palette.code_bg
+        footer_border = palette.border
+        footer_icon = ft.Icons.SHIELD_OUTLINED
+        footer_icon_color = palette.text_tertiary
+        footer_title = (
+            f"Shell sandbox · {sb.backend_label}" if sb.backend_label else "Shell sandbox active"
         )
-    elif can_install:
-        sandbox_row_controls.append(
-            ft.Row(
+        footer_caption = f"{footer_title} — shell writes in project & tmp"
+        footer_controls: list[ft.Control] = [
+            ft.Icon(footer_icon, size=12, color=footer_icon_color),
+            ft.Text(
+                footer_caption,
+                size=palette.fs(9.5),
+                color=palette.text_tertiary,
+                max_lines=1,
+                overflow=ft.TextOverflow.ELLIPSIS,
+                expand=True,
+            ),
+        ]
+        footer_height = round(30 * max(1.0, palette.font_scale))
+        footer_tooltip: str | None = (
+            "Shell sandbox is always on when available; reads and network remain allowed."
+        )
+    else:
+        footer_bg = ft.Colors.with_opacity(0.08, palette.yellow)
+        footer_border = ft.Colors.with_opacity(0.28, palette.yellow)
+        footer_icon = ft.Icons.WARNING_AMBER_ROUNDED
+        footer_icon_color = palette.yellow
+        footer_title = (
+            "Shell sandbox not installed" if sb.installable else "Shell sandbox unavailable"
+        )
+        footer_detail = sb.reason or "Plan mode only"
+        footer_controls = [
+            ft.Icon(footer_icon, size=13, color=footer_icon_color),
+            ft.Column(
                 [
                     ft.Text(
-                        "Install",
-                        size=palette.fs(11),
-                        weight=ft.FontWeight.W_600,
-                        color=palette.accent,
+                        footer_title,
+                        size=palette.fs(10),
+                        weight=ft.FontWeight.W_500,
+                        color=palette.text,
+                        max_lines=1,
+                        overflow=ft.TextOverflow.ELLIPSIS,
                     ),
-                    ft.Icon(ft.Icons.CHEVRON_RIGHT_ROUNDED, size=15, color=palette.accent),
+                    ft.Text(
+                        footer_detail,
+                        size=palette.fs(9.5),
+                        color=palette.text_tertiary,
+                        max_lines=1,
+                        overflow=ft.TextOverflow.ELLIPSIS,
+                    ),
                 ],
                 spacing=1,
                 tight=True,
-                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                expand=True,
+            ),
+        ]
+        if sandbox_installing:
+            footer_controls.append(
+                ft.ProgressRing(width=12, height=12, stroke_width=2, color=palette.accent)
             )
+        elif can_install:
+            footer_controls.append(
+                ft.Row(
+                    [
+                        ft.Text(
+                            "Install",
+                            size=palette.fs(10),
+                            weight=ft.FontWeight.W_600,
+                            color=palette.accent,
+                        ),
+                        ft.Icon(ft.Icons.CHEVRON_RIGHT_ROUNDED, size=13, color=palette.accent),
+                    ],
+                    spacing=1,
+                    tight=True,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                )
+            )
+        footer_height = round(38 * max(1.0, palette.font_scale))
+        footer_tooltip = (
+            "Open Settings → Permissions to install MXC"
+            if can_install
+            else (sb.reason or None)
         )
 
     def on_sandbox_hover(event: object) -> None:
@@ -604,64 +471,42 @@ def _ModeMenu(
         if active_hover != hovered_sandbox:
             set_hovered_sandbox(active_hover)
 
-    footer_inner_height = round(48 * max(1.0, palette.font_scale))
-    footer_top_pad = 4
-    footer_tooltip = (
-        ("Click to turn off shell sandbox" if sb.on else "Click to turn on shell sandbox")
-        if can_toggle
-        else (
-            "Open Settings → Permissions to install MXC"
-            if can_install
-            else (sb.reason or None)
-        )
-    )
-    footer_inner = ft.Container(
-        height=footer_inner_height,
-        padding=ft.Padding.symmetric(horizontal=12),
-        bgcolor=(
-            sb.frame_hover if (hovered_sandbox and sandbox_interactive) else ft.Colors.TRANSPARENT
-        ),
-        border_radius=8,
-        alignment=ft.Alignment.CENTER_LEFT,
-        animate=HOVER_ANIM,
-        ink=can_toggle,
-        on_hover=(on_sandbox_hover if sandbox_interactive else None),
-        on_click=(
-            (lambda _e, nxt=not sb.on: on_sandbox(nxt))
-            if can_toggle and on_sandbox is not None
-            else None
-        ),
-        tooltip=footer_tooltip,
-        content=ft.Row(
-            sandbox_row_controls,
-            spacing=11,
-            vertical_alignment=ft.CrossAxisAlignment.CENTER,
-        ),
-    )
+    footer_hover_bg = ft.Colors.with_opacity(0.14, palette.yellow) if hovered_sandbox else footer_bg
     sandbox_item = ft.PopupMenuItem(
         key="sandbox-menu-item",
-        height=footer_top_pad + footer_inner_height + _MENU_FRAME_PAD + _MENU_OUTER_BORDER,
+        height=footer_height,
         padding=0,
-        disabled=not sandbox_interactive,
-        # Toggling stays on footer_inner so the menu stays open and re-tints live;
-        # installing lives on PopupMenuItem so clicking dismisses the menu cleanly.
+        disabled=not can_install,
+        tooltip=footer_tooltip,
         on_click=(
             (lambda _e: (clear_hover(), on_open_sandbox_settings()))
             if can_install and on_open_sandbox_settings is not None
             else None
         ),
-        content=_framed_slice(
-            footer_inner,
+        content=ft.Container(
             width=menu_width,
-            frame_bg=sb.frame_bg,
-            frame_border=sb.frame_border,
-            bottom=True,
-            inner_pad_top=footer_top_pad,
-            inner_pad_bottom=_MENU_FRAME_PAD,
+            height=footer_height,
+            bgcolor=footer_hover_bg if can_install else footer_bg,
+            border=ft.Border.only(top=ft.BorderSide(1, footer_border)),
+            border_radius=ft.BorderRadius.only(bottom_left=11, bottom_right=11),
+            padding=ft.Padding.symmetric(horizontal=14),
+            alignment=ft.Alignment.CENTER_LEFT,
+            animate=HOVER_ANIM,
+            on_hover=(on_sandbox_hover if can_install else None),
+            content=ft.Row(
+                footer_controls,
+                spacing=9,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
         ),
     )
     items = [mode_item(idx, name) for idx, name in enumerate(agent_names)]
     items.append(sandbox_item)
+    if sb.on:
+        status_label = f"On · {sb.backend_label}" if sb.backend_label else "On"
+    else:
+        status_label = footer_title
+    menu_border = palette.border_strong if sb.on else ft.Colors.with_opacity(0.45, palette.yellow)
     return ft.PopupMenuButton(
         content=_composer_chip(
             palette,
@@ -671,16 +516,16 @@ def _ModeMenu(
             compact=compact,
             bgcolor=palette.accent_soft,
             label_color=palette.accent,
-            tooltip=f"Mode: {agent_name.title()} · Sandbox: {sb.badge}",
+            tooltip=f"Mode: {agent_name.title()} · Sandbox: {status_label}",
         ),
         items=items,
         disabled=locked,
-        bgcolor=sb.frame_bg,
+        bgcolor=popup_bg,
         elevation=4,
         shadow_color=palette.shadow,
         shape=ft.RoundedRectangleBorder(
             radius=12,
-            side=ft.BorderSide(0, ft.Colors.TRANSPARENT),
+            side=ft.BorderSide(1, menu_border),
         ),
         menu_padding=ft.Padding.all(0),
         size_constraints=ft.BoxConstraints(min_width=menu_width, max_width=menu_width),
@@ -1392,8 +1237,7 @@ def ComposerView(
     tasks_expanded: bool = False,
     on_toggle_tasks: Callable[[], None] | None = None,
     sandbox: Any | None = None,
-    sandbox_enabled: bool = True,
-    on_sandbox: Callable[[bool], None] | None = None,
+    sandbox_installing: bool = False,
     on_open_sandbox_settings: Callable[[], None] | None = None,
 ):
     # Controlled by App so TranscriptView can render the expanded checklist as
@@ -1457,11 +1301,10 @@ def ComposerView(
                     agent_names=agent_names,
                     agent_name=agent_name,
                     sandbox=sandbox,
-                    sandbox_enabled=sandbox_enabled,
+                    sandbox_installing=sandbox_installing,
                     locked=locked,
                     compact=compact,
                     on_agent=on_agent,
-                    on_sandbox=on_sandbox,
                     on_open_sandbox_settings=on_open_sandbox_settings,
                 ),
             )

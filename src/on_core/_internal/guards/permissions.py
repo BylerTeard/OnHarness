@@ -1,4 +1,4 @@
-"""Minimal permission model, shell wildcard matcher, and 6-step decision engine.
+"""Minimal permission model, shell wildcard matcher, and 5-step decision engine.
 
 This is a cooperative guardrail for an educational harness — NOT a shell sandbox.
 Shell rules match command text only (bypassable via scripts, quoting, or other
@@ -7,21 +7,20 @@ tools) and are meant to catch accidental destructive commands.
 Modes (``ApprovalMode``):
 - ``plan``: read-only; only ``READ`` tools are allowed (``WRITE`` and ``EXEC``
             tools are denied).
-- ``confirm``: ``READ`` and ``WRITE`` tools run automatically (file writes
-            remain restricted to the workspace; ``memory_write`` writes only to
-            its fixed project/user memory directories). Enabled MCP servers
-            (``mcp_call``) run automatically; ``shell`` asks for confirmation.
-- ``trust``: allowed without prompting (outside-workspace file writes are still
-            denied; static ``permissions.json`` shell ``deny`` / ``confirm``
-            rules still apply).
+- ``build``: requires an active OS shell sandbox; ``READ``, ``WRITE`` (file
+            writes remain restricted to the workspace; ``memory_write`` writes
+            only to its fixed project/user memory directories), enabled MCP
+            servers (``mcp_call``), and ``shell`` run automatically unless a
+            static ``permissions.json`` shell ``deny`` / ``confirm`` rule hits.
 
 Decision pipeline (``decide_permission``):
 1. Feature gate   — ``requires_web`` tools denied when ``web_search_enabled`` is off.
-2. Mode gate      — ``plan`` allows only ``READ`` tools.
-3. Workspace gate — file ``WRITE`` tools denied outside the workspace in every mode.
-4. Shell rules    — ``deny`` blocks, ``confirm`` asks (never memorizable).
-5. Session allow  — exact in-memory ``(tool_name, target)`` grants skip asking.
-6. Mode default   — consult the mode table above.
+2. Read allow     — ``READ`` tools run freely in both modes.
+3. Mode gate      — ``plan`` denies all non-``READ`` tools.
+4. Sandbox gate   — without an active sandbox, non-``READ`` tools are denied.
+5. Workspace gate — file ``WRITE`` tools denied outside the workspace.
+6. Rules/default  — shell ``deny``/``confirm`` rules apply; otherwise allow
+                    (unknown ``EXEC`` tools fail closed with ``confirm``).
 """
 
 from __future__ import annotations
@@ -63,25 +62,6 @@ def _normalize_shell_command(command: str) -> str:
     return _OP_NEWLINE_RE.sub(r"\1 ", text)
 
 
-# Strip odd-length backslash (Bash) or caret (cmd.exe) line continuations while
-# leaving escaped pairs (``\\<newline>``, ``^^<newline>``) intact.
-_BACKSLASH_CONTINUATION_RE = re.compile(r"(?<!\\)((?:\\\\)*)\\\r?\n")
-_CARET_CONTINUATION_RE = re.compile(r"(?<!\^)((?:\^\^)*)\^\r?\n")
-# Collapse line breaks (and optional ``#`` comment lines) right after pipeline /
-# logical operators, but not after ``;``.
-_OP_NEWLINE_RE = re.compile(r"(\|\||&&|\|)(?:[ \t]*(?:#[^\r\n]*)?\r?\n)+")
-
-
-def _normalize_shell_command(command: str) -> str:
-    """Fold shell line continuations and operator newlines before rule matching."""
-    # Run operator-newline folding before backslash stripping so a trailing ``\``
-    # inside a ``# comment`` after ``|`` does not swallow the next line.
-    text = _OP_NEWLINE_RE.sub(r"\1 ", command)
-    text = _BACKSLASH_CONTINUATION_RE.sub(r"\1", text)
-    text = _CARET_CONTINUATION_RE.sub(r"\1", text)
-    return _OP_NEWLINE_RE.sub(r"\1 ", text)
-
-
 @dataclass(frozen=True, slots=True)
 class ShellRule:
     """One compiled shell ``deny`` or ``confirm`` rule."""
@@ -102,7 +82,6 @@ class PermissionDecision:
     reason: str
     rule_id: str
     stage: str
-    memorizable: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -375,28 +354,8 @@ def _match_shell_rule(
     return confirm_hit
 
 
-def session_allow_key(
-    tool,
-    args: Mapping[str, object],
-    workspace: Path,
-) -> tuple[str, str] | None:
-    """Return the exact in-memory ``(tool_name, target)`` key, or ``None``.
-
-    - ``shell``: resolved workspace + exact trimmed command.
-    - Everything else (``READ``/``WRITE`` tools and enabled MCP servers run
-      automatically in ``confirm`` mode): ``None``.
-    """
-    if tool.name == "shell":
-        raw_cmd = args.get("command")
-        if not isinstance(raw_cmd, str) or not raw_cmd.strip():
-            return None
-        return ("shell", f"{workspace.resolve().as_posix()}::{raw_cmd.strip()}")
-
-    return None
-
-
 # ---------------------------------------------------------------------------
-# 6-step decision engine
+# 5-step decision engine
 # ---------------------------------------------------------------------------
 
 
@@ -407,13 +366,12 @@ def decide_permission(
     workspace: Path,
     mode: ApprovalMode,
     shell_rules: Sequence[ShellRule] = (),
-    session_allows: frozenset[tuple[str, str]] | set[tuple[str, str]] = frozenset(),
     web_search_enabled: bool = True,
     workspace_is_resolved: bool = False,
     sandbox_active: bool = True,
     sandbox_reason: str = "",
 ) -> PermissionDecision:
-    """Evaluate one tool call through the 6-step permission pipeline."""
+    """Evaluate one tool call through the linear permission pipeline."""
     # Step 1: feature gate (web tools require web_search_enabled).
     if tool.requires_web and not web_search_enabled:
         return PermissionDecision(
@@ -421,23 +379,40 @@ def decide_permission(
             f"tool '{tool.name}' is disabled for this session",
             "feature.web_disabled",
             stage="feature_gate",
-            memorizable=False,
         )
 
-    # Step 2: mode gate (plan allows only READ tools).
-    if mode is ApprovalMode.PLAN and tool.capability is not ToolCapability.READ:
+    # Step 2: read-only tools always run after feature checks.
+    if tool.capability is ToolCapability.READ:
+        return PermissionDecision(
+            ToolPermission.ALLOW,
+            "read-only tool",
+            "default.read",
+            stage="mode_default",
+        )
+
+    # Step 3: plan mode is strictly read-only.
+    if mode is ApprovalMode.PLAN:
+        return PermissionDecision(
+            ToolPermission.DENY,
+            f"tool '{tool.name}' is not available in plan mode. Switch to build to make changes.",
+            "mode.plan_readonly",
+            stage="mode_gate",
+        )
+
+    # Step 4: non-READ tools require an active OS shell sandbox (fail-closed).
+    if not sandbox_active:
+        detail = sandbox_reason or "unavailable on this host"
         return PermissionDecision(
             ToolPermission.DENY,
             (
-                f"tool '{tool.name}' is not available in plan mode. "
-                "Switch to confirm or trust to make changes."
+                f"tool '{tool.name}' is unavailable without an active shell sandbox "
+                f"({detail}). Only plan mode is available."
             ),
-            "mode.plan_readonly",
-            stage="mode_gate",
-            memorizable=False,
+            "sandbox.required",
+            stage="sandbox_gate",
         )
 
-    # Step 3: workspace gate (file write tools are workspace-only in every mode).
+    # Step 5: file write tools are workspace-only.
     if tool.capability is ToolCapability.WRITE and tool.path_args:
         file_paths = _tool_file_paths(tool, args)
         if not file_paths:
@@ -446,7 +421,6 @@ def decide_permission(
                 "target path is missing or invalid",
                 "workspace.invalid_target",
                 stage="workspace_gate",
-                memorizable=False,
             )
         workspace_root = workspace if workspace_is_resolved else workspace.resolve()
         if not all(path.is_relative_to(workspace_root) for path in file_paths):
@@ -458,19 +432,17 @@ def decide_permission(
                 ),
                 "workspace.outside",
                 stage="workspace_gate",
-                memorizable=False,
             )
 
-    # Step 4: shell rules (deny blocks, confirm always asks and is not memorizable).
+    # Step 6: shell rules & build defaults.
     if tool.name == "shell":
         raw_cmd = args.get("command")
         if not isinstance(raw_cmd, str) or not raw_cmd.strip():
             return PermissionDecision(
-                ToolPermission.CONFIRM,
+                ToolPermission.DENY,
                 "shell command is missing",
                 "default.shell_missing_command",
                 stage="mode_default",
-                memorizable=False,
             )
         hit = _match_shell_rule(raw_cmd, shell_rules)
         if hit is not None:
@@ -480,72 +452,20 @@ def decide_permission(
                 f"configured shell rule {action.value}: {hit.pattern}",
                 f"shell.{action.value}",
                 stage="rule",
-                memorizable=False,
-            )
-
-    # Step 5: in-memory session allow for exact (tool_name, target).
-    # Never let a previously memorized shell allow run silently without a sandbox.
-    allow_key = session_allow_key(tool, args, workspace)
-    if (
-        allow_key is not None
-        and allow_key in session_allows
-        and (tool.name != "shell" or sandbox_active)
-    ):
-        return PermissionDecision(
-            ToolPermission.ALLOW,
-            "allowed for this session",
-            "session.allow",
-            stage="session_allow",
-            memorizable=False,
-        )
-
-    # Step 6: mode default table.
-    if tool.capability is ToolCapability.READ:
-        return PermissionDecision(
-            ToolPermission.ALLOW,
-            "read-only tool",
-            "default.read",
-            stage="mode_default",
-            memorizable=False,
-        )
-
-    if tool.name == "shell" and not sandbox_active:
-        detail = sandbox_reason or "disabled"
-        if mode is ApprovalMode.TRUST:
-            return PermissionDecision(
-                ToolPermission.CONFIRM,
-                f"shell sandbox is inactive ({detail}); confirm before running unsandboxed",
-                "sandbox.inactive_confirm",
-                stage="sandbox_gate",
-                memorizable=False,
             )
         return PermissionDecision(
-            ToolPermission.CONFIRM,
-            f"shell command requires confirmation (no sandbox: {detail})",
-            "default.shell_unsandboxed",
-            stage="mode_default",
-            memorizable=False,
-        )
-
-    if mode is ApprovalMode.TRUST:
-        return PermissionDecision(
             ToolPermission.ALLOW,
-            "allowed in trust mode",
-            "mode.trust_allow",
+            "allowed in build mode",
+            "mode.build_allow",
             stage="mode_default",
-            memorizable=False,
         )
 
-    # Remaining mode is CONFIRM: WRITE tools (file writes already
-    # workspace-gated) and enabled MCP servers run automatically; shell and
-    # other EXEC tools ask for confirmation.
     if tool.capability is ToolCapability.WRITE:
         return PermissionDecision(
             ToolPermission.ALLOW,
             "write tool",
             "default.write",
             stage="mode_default",
-            memorizable=False,
         )
 
     if tool.name == "mcp_call":
@@ -554,21 +474,11 @@ def decide_permission(
             "enabled MCP server",
             "default.mcp_enabled",
             stage="mode_default",
-            memorizable=False,
         )
 
-    if tool.name == "shell":
-        return PermissionDecision(
-            ToolPermission.CONFIRM,
-            "shell command requires confirmation",
-            "default.shell",
-            stage="mode_default",
-            memorizable=allow_key is not None,
-        )
     return PermissionDecision(
         ToolPermission.CONFIRM,
         "exec tool requires confirmation",
         "default.exec",
         stage="mode_default",
-        memorizable=allow_key is not None,
     )

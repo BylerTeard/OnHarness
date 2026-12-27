@@ -113,7 +113,6 @@ async def run_shell(
     timeout_ms = int(timeout_seconds * 1000)
     spill_path = spill_file_path(view.outputs_dir)
     writable_roots = (view.workspace,)
-    sandbox_on = view.sandbox_enabled() if view.sandbox_enabled is not None else True
 
     async def _exec() -> tuple[ShellResult, str]:
         result = await run_local_shell(
@@ -122,7 +121,6 @@ async def run_shell(
             timeout_seconds,
             spill_path=spill_path,
             writable_roots=writable_roots,
-            sandbox_enabled=sandbox_on,
         )
         return result, format_shell_result(result, timeout_ms)
 

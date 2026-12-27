@@ -41,7 +41,6 @@ def _adapt_confirm(
         reason: str,
         stage: str,
         rule_id: str,
-        memorizable: bool,
     ) -> bool | str:
         request = views.ConfirmRequest(
             tool_name=name,
@@ -49,7 +48,6 @@ def _adapt_confirm(
             reason=reason,
             stage=stage,
             rule_id=rule_id,
-            memorizable=memorizable,
         )
         return await handler(request)
 
@@ -254,8 +252,7 @@ class Session:
 
             # Asked when a tool needs confirmation; awaited.
             # request is views.ConfirmRequest(tool_name, args, reason, stage, rule_id).
-            # Return True/"allow_once" -> allow once; "allow_session" -> allow
-            # and remember for this session; False/"deny"/other -> deny.
+            # Return True/"allow_once" -> allow once; False/"deny"/other -> deny.
             async def on_confirm(request: views.ConfirmRequest) -> views.ConfirmDecision:
                 return await show_approval_dialog(request)
 
@@ -300,7 +297,7 @@ class Session:
             raise RuntimeError("Session is already started")
         confirm_adapter = _adapt_confirm(on_confirm)
         confirm_fallback = (
-            (lambda name, args: confirm_adapter(name, args, "", "", "", False))
+            (lambda name, args: confirm_adapter(name, args, "", "", ""))
             if confirm_adapter is not None
             else None
         )
@@ -421,9 +418,9 @@ class Session:
     def clear_conversation(self) -> None:
         """Clear history, checklist, and scratch outputs in this session.
 
-        Session-scoped tool allows stay with the session. Requires the session
-        to be started and no turn/compaction operation to be executing; a frontend
-        local command hook may call it at a queue boundary.
+        Requires the session to be started and no turn/compaction operation to
+        be executing; a frontend local command hook may call it at a queue
+        boundary.
         """
         self._require_started()
         if self.busy:
@@ -436,25 +433,24 @@ class Session:
         """Switch the active agent mode/profile; allowed before start or while busy.
 
         A running turn keeps the profile it started with; the next turn uses
-        the new profile. Built-in modes (default ``"confirm"``):
+        the new profile. Built-in modes (default ``"build"`` when a shell
+        sandbox is available, otherwise ``"plan"``):
 
         - ``"plan"``: read-only mode (only ``READ`` tools run; ``WRITE`` and
           ``EXEC`` tools are denied).
-        - ``"confirm"``: ``READ``/``WRITE`` tools (file writes stay in
-          workspace) and enabled MCP servers run automatically; shell commands
-          ask via ``on_confirm`` (denied when unbound).
-        - ``"trust"``: all tools run without prompting; outside-workspace file
-          writes remain denied and ``permissions.json`` shell ``deny``/``confirm``
-          rules still apply. Requires an active OS shell sandbox.
+        - ``"build"``: requires an active OS shell sandbox; ``READ``,
+          ``WRITE`` (file writes stay in workspace), enabled MCP servers, and
+          sandboxed ``shell`` run without prompting, while ``permissions.json``
+          shell ``deny``/``confirm`` rules still apply.
 
         Args:
-            agent_name: Mode name (built-ins: ``"plan"``, ``"confirm"``,
-                ``"trust"``; full list in ``snapshot().agent_names``).
+            agent_name: Mode name (built-ins: ``"plan"``, ``"build"``; full
+                list in ``snapshot().agent_names``).
 
         Raises:
             RuntimeError: If the session is closed.
-            ValueError: If ``agent_name`` is unknown, or ``"trust"`` is
-                requested while the shell sandbox is disabled/unavailable.
+            ValueError: If ``agent_name`` is unknown, or ``"build"`` is
+                requested while the shell sandbox is unavailable.
         """
         self._require_mutable()
         self._session_orchestrator.switch_agent(agent_name)
@@ -489,20 +485,6 @@ class Session:
         """
         self._require_mutable()
         self._session_orchestrator.set_web_search_enabled(enabled)
-
-    def set_sandbox_enabled(self, enabled: bool) -> None:
-        """Toggle the OS shell sandbox for this session (when available on the host).
-
-        Allowed while busy; takes effect on the next shell command. Turning the
-        sandbox off while in ``"trust"`` automatically falls back to
-        ``"confirm"``. No-op on hosts without an available sandbox backend.
-
-        Raises:
-            RuntimeError: If the session is closed.
-            ValueError: If ``enabled`` is not a boolean.
-        """
-        self._require_mutable()
-        self._session_orchestrator.set_sandbox_enabled(enabled)
 
     def has_tool(self, name: str) -> bool:
         """Whether this session's current model toolset includes ``name``.
@@ -604,7 +586,7 @@ class Session:
             ``views.SessionSnapshotOutput`` with ``agent_names``, ``agent_name``,
             ``model``, ``connection_name``, ``reasoning_effort``, ``workspace``,
             ``web_search_enabled``, ``approval_mode``
-            ("plan" | "confirm" | "trust"), ``checklist`` (tuple of
+            ("plan" | "build"), ``checklist`` (tuple of
             ``views.ChecklistItemOutput``), and ``tasks`` (tuple of
             ``views.TaskOutput``).
         """
@@ -633,7 +615,6 @@ class Session:
             approval_mode=snapshot.approval.value,
             checklist=checklist,
             tasks=tasks,
-            sandbox_enabled=snapshot.sandbox_enabled,
         )
 
     def context_usage(self) -> views.ContextUsageOutput:

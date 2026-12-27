@@ -126,7 +126,8 @@ class UiState:
     mcp_config_path: str = ""
     permissions: Any | None = None
     sandbox: Any | None = None
-    sandbox_enabled: bool = True
+    sandbox_installing: bool = False
+    sandbox_install_message: str = ""
 
 
 @dataclass(frozen=True)

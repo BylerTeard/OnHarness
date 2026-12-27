@@ -15,7 +15,16 @@ def test_engine_factory_validation() -> None:
         Engine(123)  # type: ignore[arg-type]
 
 
-async def test_engine_lifecycle_is_idempotent_and_terminal() -> None:
+async def test_engine_lifecycle_is_idempotent_and_terminal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from on_core._internal.primitives import sandbox as _sandbox
+
+    monkeypatch.setattr(
+        _sandbox,
+        "sandbox_status",
+        lambda: _sandbox.SandboxStatus(enabled=True, backend="seatbelt"),
+    )
     engine = Engine()
     status = engine.status()
     assert status.state == "created"

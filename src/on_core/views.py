@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
 EngineState = Literal["created", "running", "terminated"]
 SessionState = Literal["created", "started", "closed"]
-ApprovalMode = Literal["plan", "confirm", "trust"]
+ApprovalMode = Literal["plan", "build"]
 ReasoningEffort = Literal["none", "low", "medium", "high", "xhigh", "max"]
 PermissionAction = Literal["allow", "confirm", "deny"]
 SkillScope = Literal["user", "project"]
@@ -163,11 +163,10 @@ class PermissionDecisionOutput:
 
 @dataclass(frozen=True, slots=True)
 class ShellPermissionPreviewOutput:
-    """Preview of one shell command across all three approval modes."""
+    """Preview of one shell command across both approval modes."""
 
     plan: PermissionDecisionOutput
-    confirm: PermissionDecisionOutput
-    trust: PermissionDecisionOutput
+    build: PermissionDecisionOutput
 
 
 @dataclass(frozen=True, slots=True)
@@ -298,7 +297,6 @@ class SessionSnapshotOutput:
     approval_mode: ApprovalMode
     checklist: tuple[ChecklistItemOutput, ...]
     tasks: tuple[TaskOutput, ...] = ()
-    sandbox_enabled: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -434,7 +432,7 @@ class AskUserResponse:
     timed_out: bool = False
 
 
-ConfirmDecision = Literal["deny", "allow_once", "allow_session"]
+ConfirmDecision = Literal["deny", "allow_once"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -446,4 +444,3 @@ class ConfirmRequest:
     reason: str = ""
     stage: str = ""
     rule_id: str = ""
-    memorizable: bool = True

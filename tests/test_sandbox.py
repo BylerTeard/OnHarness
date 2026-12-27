@@ -32,24 +32,16 @@ def _reset_cache():
 # ===========================================================================
 
 
-def test_sandbox_env_opt_out_and_unsupported_os(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv(_sandbox.SANDBOX_ENV_VAR, "off")
-    status = _sandbox.sandbox_status()
-    assert status.enabled is False
-    assert status.installable is False
-    assert _sandbox.SANDBOX_ENV_VAR in status.reason
-    assert _sandbox.wrap_command(("/bin/echo", "hi"), ("/tmp",)) == ("/bin/echo", "hi")
-    assert _sandbox.wrap_windows_shell("echo hi", "C:\\ws", ("C:\\ws",)) is None
-
-    _sandbox.clear_sandbox_cache()
-    monkeypatch.delenv(_sandbox.SANDBOX_ENV_VAR)
+def test_sandbox_unsupported_os_and_warning(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_sandbox.sys, "platform", "freebsd14")
     monkeypatch.setattr(_sandbox.platform, "system", lambda: "FreeBSD")
     unsupported_status = _sandbox.sandbox_status()
     assert unsupported_status.enabled is False
     assert unsupported_status.installable is False
     assert "FreeBSD" in unsupported_status.reason
+    assert "plan mode" in _sandbox.sandbox_warning(unsupported_status).lower()
     assert _sandbox.wrap_command(("/bin/echo", "hi"), ("/tmp",)) == ("/bin/echo", "hi")
+    assert _sandbox.wrap_windows_shell("echo hi", "C:\\ws", ("C:\\ws",)) is None
 
 
 # ===========================================================================
@@ -79,7 +71,6 @@ def test_macos_sandbox_wraps_argv_when_probe_succeeds(
 ) -> None:
     ws = tmp_path / "ws"
     ws.mkdir()
-    monkeypatch.delenv(_sandbox.SANDBOX_ENV_VAR, raising=False)
     monkeypatch.setattr(_sandbox.sys, "platform", "darwin")
     monkeypatch.setattr(_sandbox_macos, "resolve_sandbox_exec", lambda: "/usr/bin/sandbox-exec")
 
@@ -96,16 +87,8 @@ def test_macos_sandbox_wraps_argv_when_probe_succeeds(
     assert _sandbox_macos._escape_sbpl_string(str(ws.resolve())) in wrapped[2]
     assert wrapped[3:] == ("/bin/bash", "-c", "echo ok")
 
-    # Per-session toggle off bypasses wrapping even when host supports sandbox.
-    assert _sandbox.wrap_command(("/bin/bash", "-c", "echo ok"), (ws,), enabled=False) == (
-        "/bin/bash",
-        "-c",
-        "echo ok",
-    )
-
 
 def test_macos_sandbox_falls_back_when_probe_fails(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv(_sandbox.SANDBOX_ENV_VAR, raising=False)
     monkeypatch.setattr(_sandbox.sys, "platform", "darwin")
     monkeypatch.setattr(_sandbox_macos, "resolve_sandbox_exec", lambda: "/usr/bin/sandbox-exec")
 
@@ -159,7 +142,6 @@ def test_linux_bwrap_wraps_argv_when_probe_succeeds(
 ) -> None:
     ws = tmp_path / "ws"
     ws.mkdir()
-    monkeypatch.delenv(_sandbox.SANDBOX_ENV_VAR, raising=False)
     monkeypatch.setattr(_sandbox.sys, "platform", "linux")
     monkeypatch.setattr(_sandbox_linux, "resolve_bwrap", lambda: "/usr/bin/bwrap")
     monkeypatch.setattr(
@@ -180,16 +162,8 @@ def test_linux_bwrap_wraps_argv_when_probe_succeeds(
         wrapped[i : i + 3] for i in range(1, sep - 1)
     ]
 
-    # Per-session toggle off bypasses wrapping even when host supports bwrap.
-    assert _sandbox.wrap_command(("/bin/sh", "-c", "echo ok"), (ws,), enabled=False) == (
-        "/bin/sh",
-        "-c",
-        "echo ok",
-    )
-
 
 def test_linux_bwrap_probe_failure_reasons(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv(_sandbox.SANDBOX_ENV_VAR, raising=False)
     monkeypatch.setattr(_sandbox.sys, "platform", "linux")
 
     # 1. Missing binary -> unavailable (not auto-installable)
@@ -268,7 +242,6 @@ def test_windows_mxc_request_schema_and_validation(monkeypatch: pytest.MonkeyPat
 def test_windows_mxc_probe_success_and_wrap_via_config_env(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv(_sandbox.SANDBOX_ENV_VAR, raising=False)
     monkeypatch.setattr(_sandbox.sys, "platform", "win32")
     monkeypatch.setattr(
         _sandbox_windows, "resolve_wxc_exec", lambda: r"C:\app\bin\wxc-exec.exe"
@@ -305,12 +278,8 @@ def test_windows_mxc_probe_success_and_wrap_via_config_env(
     assert decoded["containment"] == "processcontainer"
     assert decoded["process"]["cwd"] == r"C:\ws"
 
-    # Per-session toggle off bypasses MXC even when host supports it.
-    assert _sandbox.wrap_windows_shell("echo ok", r"C:\ws", (r"C:\ws",), enabled=False) is None
-
 
 def test_windows_mxc_probe_failure_reasons(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv(_sandbox.SANDBOX_ENV_VAR, raising=False)
     monkeypatch.delenv(_sandbox.WXC_EXEC_ENV_VAR, raising=False)
     monkeypatch.setattr(_sandbox.sys, "platform", "win32")
 
@@ -432,20 +401,20 @@ async def test_run_local_shell_windows_dispatches_to_mxc_or_shell(
     monkeypatch.setattr(
         _exec,
         "wrap_windows_shell",
-        lambda cmd, cwd, roots, *, enabled=True: (
-            ((r"C:\wxc-exec.exe", "--config-env"), {"MXC_CONFIG_BASE64": "abc"})
-            if enabled
-            else None
+        lambda cmd, cwd, roots: (
+            (r"C:\wxc-exec.exe", "--config-env"),
+            {"MXC_CONFIG_BASE64": "abc"},
         ),
     )
 
-    res_on = await _exec.run_local_shell("echo hi", ws, 5.0, sandbox_enabled=True)
+    res_on = await _exec.run_local_shell("echo hi", ws, 5.0)
     assert res_on.output == "ok"
     assert calls[-1][0] == "exec"
     assert calls[-1][1] == (r"C:\wxc-exec.exe", "--config-env")
     assert calls[-1][2]["MXC_CONFIG_BASE64"] == "abc"
 
-    res_off = await _exec.run_local_shell("echo hi", ws, 5.0, sandbox_enabled=False)
+    monkeypatch.setattr(_exec, "wrap_windows_shell", lambda cmd, cwd, roots: None)
+    res_off = await _exec.run_local_shell("echo hi", ws, 5.0)
     assert res_off.output == "ok"
     assert calls[-1][0] == "shell"
     assert calls[-1][1] == "echo hi"
@@ -467,6 +436,489 @@ def test_fetch_mxc_extracts_only_target_arch_binary(tmp_path: Path) -> None:
     out_arm = tmp_path / "out_arm" / "wxc-exec.exe"
     _sandbox_windows.extract_wxc_exec(archive, "arm64", out_arm)
     assert out_arm.read_bytes() == b"ARM64-BINARY"
+
+
+def test_windows_verify_wxc_signature_and_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive = tmp_path / "mxc-release-binaries.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("x64/wxc-exec.exe", b"X64-BINARY")
+
+    monkeypatch.setattr(_sandbox_windows.shutil, "which", lambda _n: "powershell.exe")
+    seen_paths: list[str] = []
+
+    def make_runner(status: str, subject: str):
+        def fake_run(argv, **kwargs):
+            seen_paths.append(kwargs["env"][_sandbox_windows._VERIFY_PATH_ENV])
+            assert argv[0] == "powershell.exe"
+            assert "-NoProfile" in argv and "-NonInteractive" in argv
+            return subprocess.CompletedProcess(
+                argv,
+                returncode=0,
+                stdout=json.dumps({"Status": status, "Subject": subject}),
+                stderr="",
+            )
+
+        return fake_run
+
+    # 1. Valid Microsoft Corporation signature succeeds and passes a .tmp.exe path.
+    out_ok = tmp_path / "ok" / "wxc-exec.exe"
+    monkeypatch.setattr(
+        _sandbox_windows.subprocess,
+        "run",
+        make_runner("Valid", 'CN=Microsoft Corporation, O="Microsoft, Inc.", C=US'),
+    )
+    _sandbox_windows.extract_wxc_exec(archive, "x64", out_ok, verify_signature=True)
+    assert out_ok.read_bytes() == b"X64-BINARY"
+    assert seen_paths[-1].endswith(".tmp.exe")
+
+    # 2. Spoofed signer or non-Valid status rejects and removes the temp file.
+    for status, subject in (
+        ("NotSigned", ""),
+        ("HashMismatch", "CN=Microsoft Corporation, C=US"),
+        ("Valid", "CN=Evil Microsoft Corporation, C=US"),
+        ("Valid", "O=Microsoft Corporation, CN=Attacker, C=US"),
+    ):
+        out_bad = tmp_path / "bad" / "wxc-exec.exe"
+        monkeypatch.setattr(_sandbox_windows.subprocess, "run", make_runner(status, subject))
+        with pytest.raises(RuntimeError, match="signature rejected"):
+            _sandbox_windows.extract_wxc_exec(archive, "x64", out_bad, verify_signature=True)
+        assert not out_bad.exists()
+        assert not (tmp_path / "bad").exists() or list((tmp_path / "bad").iterdir()) == []
+
+
+def test_windows_signature_edge_cases_and_existing_file_preserved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Torture-test Authenticode parsing, error paths, special chars, and atomic rollback."""
+    archive = tmp_path / "mxc-release-binaries.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("x64/wxc-exec.exe", b"NEW-PAYLOAD")
+
+    # Target path packed with spaces, quotes, brackets, $, and CJK.
+    evil_dir = tmp_path / "我的 [项目] $test's dir"
+    evil_dir.mkdir()
+    existing = evil_dir / "wxc-exec.exe"
+    existing.write_bytes(b"GOOD-EXISTING")
+
+    # 1. Missing PowerShell fails closed and preserves existing binary.
+    monkeypatch.setattr(_sandbox_windows.shutil, "which", lambda _n: None)
+    with pytest.raises(RuntimeError, match="PowerShell is required"):
+        _sandbox_windows.extract_wxc_exec(archive, "x64", existing, verify_signature=True)
+    assert existing.read_bytes() == b"GOOD-EXISTING"
+    assert list(evil_dir.iterdir()) == [existing]
+
+    monkeypatch.setattr(_sandbox_windows.shutil, "which", lambda _n: "powershell.exe")
+
+    # 2. Timeout, non-zero exit, invalid JSON, empty stdout, and wrong JSON shapes.
+    def raise_timeout(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, timeout=15.0)
+
+    monkeypatch.setattr(_sandbox_windows.subprocess, "run", raise_timeout)
+    with pytest.raises(RuntimeError, match="Failed to verify"):
+        _sandbox_windows.extract_wxc_exec(archive, "x64", existing, verify_signature=True)
+    assert existing.read_bytes() == b"GOOD-EXISTING"
+
+    for completed in (
+        subprocess.CompletedProcess(["ps"], returncode=1, stdout="", stderr="access denied"),
+        subprocess.CompletedProcess(["ps"], returncode=0, stdout="not-json", stderr=""),
+        subprocess.CompletedProcess(["ps"], returncode=0, stdout="", stderr=""),
+        subprocess.CompletedProcess(["ps"], returncode=0, stdout="[]", stderr=""),
+        subprocess.CompletedProcess(["ps"], returncode=0, stdout="{}", stderr=""),
+    ):
+        monkeypatch.setattr(_sandbox_windows.subprocess, "run", lambda *_a, _c=completed, **_k: _c)
+        with pytest.raises(RuntimeError):
+            _sandbox_windows.extract_wxc_exec(archive, "x64", existing, verify_signature=True)
+        assert existing.read_bytes() == b"GOOD-EXISTING"
+        assert list(evil_dir.iterdir()) == [existing]
+
+    # 3. Special characters in path travel via env var only, never inside -Command text.
+    captured_cmd: list[list[str]] = []
+    captured_env_path: list[str] = []
+
+    def ok_runner(argv, **kwargs):
+        captured_cmd.append(list(argv))
+        captured_env_path.append(kwargs["env"][_sandbox_windows._VERIFY_PATH_ENV])
+        return subprocess.CompletedProcess(
+            argv,
+            returncode=0,
+            stdout=json.dumps(
+                {
+                    "Status": "Valid",
+                    "Subject": "CN=Microsoft Corporation, O=Microsoft Corporation, C=US",
+                }
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr(_sandbox_windows.subprocess, "run", ok_runner)
+    _sandbox_windows.extract_wxc_exec(archive, "x64", existing, verify_signature=True)
+    assert existing.read_bytes() == b"NEW-PAYLOAD"
+    assert list(evil_dir.iterdir()) == [existing]
+    assert "$test's" not in " ".join(captured_cmd[-1])
+    assert str(evil_dir) in captured_env_path[-1]
+
+    # 4. Strict RDN checks on tricky Subject strings.
+    assert _sandbox_windows._has_microsoft_cn("CN=Microsoft Corporation") is True
+    assert (
+        _sandbox_windows._has_microsoft_cn('cn=microsoft corporation, o="Microsoft, Inc.", c=us')
+        is True
+    )
+    for spoof in (
+        "",
+        "CN=Microsoft Corporation Evil, C=US",
+        "CN=NotMicrosoft Corporation, C=US",
+        "O=Microsoft Corporation, CN=Attacker, C=US",
+        "OU=CN=Microsoft Corporation, CN=Attacker, C=US",
+        "CN=Microsoft Corporation; O=Evil",
+    ):
+        assert _sandbox_windows._has_microsoft_cn(spoof) is False, spoof
+
+
+def test_windows_install_enforces_signature_on_all_three_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Range ZIP, HTTP-200 full ZIP fallback, and --zip all pass verify_signature=True."""
+    import io
+
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("x64/wxc-exec.exe", b"SIGNED-BIN")
+    archive_bytes = zip_buf.getvalue()
+    local_zip = tmp_path / "local.zip"
+    local_zip.write_bytes(archive_bytes)
+
+    verify_calls: list[Path] = []
+    monkeypatch.setattr(_sandbox_windows.sys, "platform", "win32")
+    monkeypatch.setattr(
+        _sandbox_windows, "verify_wxc_signature", lambda p: verify_calls.append(p)
+    )
+
+    # Path 1: local --zip
+    _sandbox_windows.install_wxc_exec(
+        tmp_path / "p1" / "wxc-exec.exe", arch="x64", zip_path=local_zip
+    )
+    assert len(verify_calls) == 1
+
+    class _FakeResp:
+        def __init__(self, status: int, body: bytes, headers: dict[str, str], url: str) -> None:
+            self.status = status
+            self._buf = io.BytesIO(body)
+            self.headers = headers
+            self._url = url
+
+        def getcode(self) -> int:
+            return self.status
+
+        def geturl(self) -> str:
+            return self._url
+
+        def read(self, n: int = -1) -> bytes:
+            return self._buf.read(n)
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+    monkeypatch.setattr(
+        _sandbox_windows,
+        "_resolve_mxc_asset_url",
+        lambda _v: ("v1.3.0", "https://example.test/mxc.zip", len(archive_bytes)),
+    )
+
+    # Path 2: HTTP Range (206)
+    def fake_range(req, timeout=30):
+        hdr = req.get_header("Range")
+        start_s, end_s = hdr[len("bytes=") :].split("-")
+        start = int(start_s)
+        end = min(int(end_s), len(archive_bytes) - 1)
+        return _FakeResp(
+            206,
+            archive_bytes[start : end + 1],
+            {"Content-Range": f"bytes {start}-{end}/{len(archive_bytes)}"},
+            "https://cdn.example.test/mxc.zip",
+        )
+
+    monkeypatch.setattr(_sandbox_windows.urllib.request, "urlopen", fake_range)
+    _sandbox_windows.install_wxc_exec(tmp_path / "p2" / "wxc-exec.exe", arch="x64")
+    assert len(verify_calls) == 2
+
+    # Path 3: HTTP 200 full-archive fallback
+    monkeypatch.setattr(
+        _sandbox_windows.urllib.request,
+        "urlopen",
+        lambda _req, timeout=30: _FakeResp(200, archive_bytes, {}, "https://example.test/mxc.zip"),
+    )
+    _sandbox_windows.install_wxc_exec(tmp_path / "p3" / "wxc-exec.exe", arch="x64")
+    assert len(verify_calls) == 3
+    assert all(str(p).endswith(".tmp.exe") for p in verify_calls)
+
+
+def test_sandbox_cache_atomic_stress_and_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hammer sandbox cache across 16 threads and verify fail-closed when exe is missing."""
+    import threading
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    # 1. Fail-closed: corrupting cache to enabled=True with exe=None must raise, never bypass.
+    for backend in ("seatbelt", "bwrap"):
+        monkeypatch.setattr(
+            _sandbox,
+            "_cached_probe",
+            (_sandbox.SandboxStatus(enabled=True, backend=backend), None),
+        )
+        with pytest.raises(RuntimeError, match="no executable"):
+            _sandbox.wrap_command(("/bin/echo", "hi"), (ws,))
+
+    monkeypatch.setattr(
+        _sandbox,
+        "_cached_probe",
+        (_sandbox.SandboxStatus(enabled=True, backend="mxc"), None),
+    )
+    with pytest.raises(RuntimeError, match="no executable"):
+        _sandbox.wrap_windows_shell("echo hi", r"C:\ws", (r"C:\ws",))
+
+    # 2. High-concurrency stress: readers + cache invalidators never race or tear.
+    _sandbox.clear_sandbox_cache()
+    monkeypatch.setattr(
+        _sandbox,
+        "_probe_platform",
+        lambda: (_sandbox.SandboxStatus(enabled=True, backend="seatbelt"), "/usr/bin/sandbox-exec"),
+    )
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(16)
+
+    def worker(idx: int) -> None:
+        try:
+            barrier.wait(timeout=5.0)
+            for step in range(400):
+                if idx % 4 == 0 and step % 5 == 0:
+                    _sandbox.clear_sandbox_cache()
+                st = _sandbox.sandbox_status()
+                assert st.enabled is True
+                wrapped = _sandbox.wrap_command(("/bin/echo", "ok"), (ws,))
+                assert wrapped[0] == "/usr/bin/sandbox-exec"
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(16)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15.0)
+        assert not t.is_alive()
+    assert errors == []
+
+
+def test_install_windows_sandbox_serializes_concurrent_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_INSTALL_LOCK guarantees at most one concurrent wxc-exec.exe installation."""
+    import threading
+    import time
+
+    active = 0
+    peak = 0
+    guard = threading.Lock()
+    monkeypatch.setattr(_sandbox.sys, "platform", "win32")
+
+    def slow_install(*, on_progress=None):
+        nonlocal active, peak
+        with guard:
+            active += 1
+            peak = max(peak, active)
+        try:
+            time.sleep(0.03)
+        finally:
+            with guard:
+                active -= 1
+
+    monkeypatch.setattr(_sandbox_windows, "install_wxc_exec", slow_install)
+    monkeypatch.setattr(
+        _sandbox_windows, "probe_mxc", lambda: (True, "", r"C:\wxc-exec.exe", False)
+    )
+    results: list[_sandbox.SandboxStatus] = []
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(8)
+
+    def runner() -> None:
+        try:
+            barrier.wait(timeout=5.0)
+            results.append(_sandbox.install_windows_sandbox())
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=runner) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10.0)
+        assert not t.is_alive()
+    assert errors == []
+    assert peak == 1
+    assert len(results) == 8
+    assert all(r.enabled and r.backend == "mxc" for r in results)
+
+
+def test_sandbox_paths_with_special_chars_and_control_rejection(tmp_path: Path) -> None:
+    """Verify tricky workspace names escape cleanly across all three backends."""
+    # Windows forbids literal double-quotes in real directory names.
+    dirname = (
+        "proj a (b) $HOME 中文; test"
+        if sys.platform == "win32"
+        else 'proj "a" (b) $HOME 中文; test'
+    )
+    tricky = tmp_path / dirname
+    tricky.mkdir()
+
+    profile = _sandbox.seatbelt_profile((tricky,))
+    assert _sandbox_macos._escape_sbpl_string(str(tricky.resolve())) in profile
+    assert _sandbox_macos._escape_sbpl_string('/tmp/proj "quoted"') == '/tmp/proj \\"quoted\\"'
+
+    bargs = _sandbox.bwrap_args((tricky,))
+    assert str(tricky.resolve()) in bargs
+
+    req = _sandbox.mxc_request(
+        'echo "hello $world" && dir',
+        r"D:\我的 项目 (1)\$test",
+        (r"D:\我的 项目 (1)\$test",),
+        comspec=r"C:\Windows\System32\cmd.exe",
+    )
+    assert req["process"]["cwd"] == r"D:\我的 项目 (1)\$test"
+
+    for bad in ("a\0b", "a\nb", "a\rb"):
+        with pytest.raises(ValueError, match="control character"):
+            _sandbox.seatbelt_profile((bad,))
+        with pytest.raises(ValueError, match="control character"):
+            _sandbox.bwrap_args((bad,))
+        with pytest.raises(ValueError, match="control character"):
+            _sandbox.mxc_request("echo ok", bad, (bad,))
+
+
+async def test_parallel_authorization_stress_and_mid_burst_sandbox_drop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """20 concurrent authorizations stay deterministic and fail closed if sandbox drops."""
+    import asyncio
+
+    from on_core._internal.actions.tools.context.memory_write import MEMORY_WRITE_TOOL
+    from on_core._internal.actions.tools.files.edit import WRITE_TOOL
+    from on_core._internal.actions.tools.files.read import READ_TOOL
+    from on_core._internal.actions.tools.mcp.mcp_call import MCP_CALL_TOOL
+    from on_core._internal.actions.tools.shell.shell import SHELL_TOOL
+    from on_core._internal.guards.permissions import default_shell_rules
+    from on_core._internal.loop import tool_dispatch
+    from on_core._internal.loop.session_bridge import make_session_bridge
+    from on_core._internal.state.types import ApprovalMode
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    inside = ws / "ok.txt"
+    inside.write_text("hi", encoding="utf-8")
+    outside = tmp_path / "out.txt"
+    outside.write_text("no", encoding="utf-8")
+
+    class FakeSession:
+        def __init__(self) -> None:
+            self.workspace = ws.resolve()
+            self.approval_mode = ApprovalMode.BUILD
+            self.web_search_enabled = True
+            self.confirm_lock = asyncio.Lock()
+
+        def shell_rules(self):
+            return default_shell_rules()
+
+    session = FakeSession()
+    confirm_count = 0
+
+    async def on_confirm(name, args, reason, stage, rule_id):
+        nonlocal confirm_count
+        confirm_count += 1
+        await asyncio.sleep(0.005)
+        return "allow_once"
+
+    bridge = make_session_bridge(on_confirm_request=on_confirm)
+
+    # Phase 1: sandbox up -> all calls follow exact build rules.
+    monkeypatch.setattr(
+        tool_dispatch,
+        "sandbox_status",
+        lambda: _sandbox.SandboxStatus(enabled=True, backend="seatbelt"),
+    )
+    ok_calls = [
+        (READ_TOOL, {"path": str(outside)}),
+        (WRITE_TOOL, {"path": str(inside), "content": "x"}),
+        (MEMORY_WRITE_TOOL, {"action": "create", "scope": "project"}),
+        (MCP_CALL_TOOL, {"server": "s", "tool": "t"}),
+        (SHELL_TOOL, {"command": "pytest -q"}),
+    ] * 4
+    results = await asyncio.gather(
+        *(
+            tool_dispatch.authorize_tool_call(
+                t, t.name, a, session=session, bridge=bridge, approval_mode=ApprovalMode.BUILD
+            )
+            for t, a in ok_calls
+        )
+    )
+    assert all(r is None for r in results)
+
+    # shell.confirm always asks; shell.deny and outside write always deny without asking.
+    confirm_res = await asyncio.gather(
+        *(
+            tool_dispatch.authorize_tool_call(
+                SHELL_TOOL,
+                "shell",
+                {"command": "rm foo.txt"},
+                session=session,
+                bridge=bridge,
+                approval_mode=ApprovalMode.BUILD,
+            )
+            for _ in range(5)
+        )
+    )
+    assert confirm_res == [None] * 5
+    assert confirm_count == 5
+
+    # Phase 2: sandbox drops -> READ still passes, every non-READ immediately denies.
+    monkeypatch.setattr(
+        tool_dispatch,
+        "sandbox_status",
+        lambda: _sandbox.SandboxStatus(enabled=False, reason="lost"),
+    )
+    assert (
+        await tool_dispatch.authorize_tool_call(
+            READ_TOOL,
+            "read",
+            {"path": str(outside)},
+            session=session,
+            bridge=bridge,
+            approval_mode=ApprovalMode.BUILD,
+        )
+        is None
+    )
+    blocked = await asyncio.gather(
+        *(
+            tool_dispatch.authorize_tool_call(
+                t, t.name, a, session=session, bridge=bridge, approval_mode=ApprovalMode.BUILD
+            )
+            for t, a in [
+                (WRITE_TOOL, {"path": str(inside), "content": "x"}),
+                (MEMORY_WRITE_TOOL, {"action": "create", "scope": "project"}),
+                (MCP_CALL_TOOL, {"server": "s", "tool": "t"}),
+                (SHELL_TOOL, {"command": "pytest -q"}),
+                (SHELL_TOOL, {"command": "rm foo.txt"}),
+                (SHELL_TOOL, {"command": "rm -rf /"}),
+            ]
+        )
+    )
+    assert all(isinstance(msg, str) and "lost" in msg for msg in blocked)
+    assert confirm_count == 5  # never even prompted when sandbox is down
 
 
 def test_windows_install_wxc_exec_range_and_fallback(
@@ -511,6 +963,7 @@ def test_windows_install_wxc_exec_range_and_fallback(
         "_resolve_mxc_asset_url",
         lambda _ver: ("v1.3.0", "https://example.test/mxc.zip", len(archive_bytes)),
     )
+    monkeypatch.setattr(_sandbox_windows, "verify_wxc_signature", lambda _path: None)
 
     # 1. Range-capable server: downloads far less than the full archive.
     range_bytes = 0
@@ -608,9 +1061,8 @@ async def test_engine_status_exposes_sandbox_and_shell_passes_workspace(
         *,
         spill_path=None,
         writable_roots=None,
-        sandbox_enabled=True,
     ):
-        seen_roots.append((cwd, writable_roots, sandbox_enabled))
+        seen_roots.append((cwd, writable_roots))
         return ShellResult(output="ok", exit_code=0)
 
     monkeypatch.setattr(_shell_tool, "run_local_shell", fake_run_local_shell)
@@ -623,29 +1075,18 @@ async def test_engine_status_exposes_sandbox_and_shell_passes_workspace(
         await session.start()
         try:
             view = session._session_orchestrator.tool_view()
-            assert session.snapshot().sandbox_enabled is True
             out = await _shell_tool.run_shell("echo ok", view=view)
             assert out == "ok"
             # shell always runs in and pins writable_roots to the session workspace.
-            assert seen_roots == [(ws.resolve(), (ws.resolve(),), True)]
-
-            # Toggling sandbox off applies dynamically on the next call.
-            session.set_sandbox_enabled(False)
-            assert session.snapshot().sandbox_enabled is False
-            await _shell_tool.run_shell("echo ok", view=view)
-            assert seen_roots[-1] == (ws.resolve(), (ws.resolve(),), False)
-
-            with pytest.raises(ValueError, match="boolean"):
-                session.set_sandbox_enabled("no")  # type: ignore[arg-type]
+            assert seen_roots == [(ws.resolve(), (ws.resolve(),))]
         finally:
             await session.close()
 
 
-async def test_trust_mode_requires_active_shell_sandbox(
+async def test_build_mode_requires_active_shell_sandbox_and_start_warns(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from on_core import events
     from on_core._internal.actions.tools.shell.shell import SHELL_TOOL
     from on_core._internal.loop import session_orchestrator, tool_dispatch
     from on_core._internal.state.types import ToolPermission
@@ -653,88 +1094,48 @@ async def test_trust_mode_requires_active_shell_sandbox(
     ws = tmp_path / "ws"
     ws.mkdir()
 
-    # 1. Host sandbox unavailable: cannot switch to trust; shell asks without memorizing.
     down = _sandbox.SandboxStatus(enabled=False, reason="MXC not installed", installable=True)
     up = _sandbox.SandboxStatus(enabled=True, backend="mxc")
+    monkeypatch.setattr(_sandbox, "sandbox_status", lambda: down)
     monkeypatch.setattr(session_orchestrator, "sandbox_status", lambda: down)
     monkeypatch.setattr(tool_dispatch, "sandbox_status", lambda: down)
 
-    async with Engine(data_dir=tmp_path / "data_down") as engine:
-        engine.save_connection(views.ConnectionInput(name="c", api_key="k", default_model="m"))
-        session = engine.create_session(ws)
-        seen_events: list[events.SessionEvent] = []
-        await session.start(on_event=seen_events.append)
+    # 1. Host sandbox unavailable: start() emits warning, defaults to plan, blocks build.
+    engine_down = Engine(data_dir=tmp_path / "data_down")
+    warnings = await engine_down.start()
+    try:
+        assert any("MXC not installed" in w and "plan" in w.lower() for w in warnings)
+        engine_down.save_connection(views.ConnectionInput(name="c", api_key="k", default_model="m"))
+        session = engine_down.create_session(ws)
+        await session.start()
         try:
-            assert session.snapshot().agent_name == "confirm"
+            assert session.snapshot().agent_name == "plan"
             with pytest.raises(ValueError, match="shell sandbox"):
-                session.switch_agent("trust")
-            # Turning sandbox off while already in confirm/plan emits no fallback notice.
-            session.set_sandbox_enabled(False)
-            assert not any(
-                isinstance(e, events.NoticeSessionEvent) and "confirm mode" in e.text
-                for e in seen_events
-            )
-            session.set_sandbox_enabled(True)
-            session.switch_agent("plan")
-            session.set_sandbox_enabled(False)
-            assert not any(
-                isinstance(e, events.NoticeSessionEvent) and "confirm mode" in e.text
-                for e in seen_events
-            )
-            session.switch_agent("confirm")
+                session.switch_agent("build")
             dec = tool_dispatch._decide_current_permission(
                 session._session_orchestrator,
                 SHELL_TOOL,
                 {"command": "pytest -q"},
                 approval_mode=session._session_orchestrator.approval_mode,
             )
-            assert dec.result is ToolPermission.CONFIRM
-            assert dec.memorizable is False
-            assert "disabled for this session" in dec.reason
-            session.set_sandbox_enabled(True)
-            dec_unavail = tool_dispatch._decide_current_permission(
-                session._session_orchestrator,
-                SHELL_TOOL,
-                {"command": "pytest -q"},
-                approval_mode=session._session_orchestrator.approval_mode,
-            )
-            assert dec_unavail.result is ToolPermission.CONFIRM
-            assert dec_unavail.memorizable is False
-            assert "MXC not installed" in dec_unavail.reason
+            assert dec.result is ToolPermission.DENY
         finally:
             await session.close()
+    finally:
+        await engine_down.shutdown()
 
-    # 2. Host sandbox available: trust allowed; disabling sandbox auto-reverts & notifies.
+    # 2. Host sandbox available: defaults to build; disappearing mid-session fails closed.
+    monkeypatch.setattr(_sandbox, "sandbox_status", lambda: up)
     monkeypatch.setattr(session_orchestrator, "sandbox_status", lambda: up)
     monkeypatch.setattr(tool_dispatch, "sandbox_status", lambda: up)
 
     async with Engine(data_dir=tmp_path / "data_up") as engine:
         engine.save_connection(views.ConnectionInput(name="c", api_key="k", default_model="m"))
         session = engine.create_session(ws)
-        seen_events_up: list[events.SessionEvent] = []
-        await session.start(on_event=seen_events_up.append)
+        await session.start()
         try:
-            session.switch_agent("trust")
-            assert session.snapshot().agent_name == "trust"
-            # Disabling sandbox falls back from trust -> confirm and emits a notice.
-            session.set_sandbox_enabled(False)
-            assert session.snapshot().sandbox_enabled is False
-            assert session.snapshot().agent_name == "confirm"
-            assert any(
-                isinstance(e, events.NoticeSessionEvent)
-                and "confirm mode" in e.text
-                and "sandbox" in e.text
-                for e in seen_events_up
-            )
-            with pytest.raises(ValueError, match="disabled"):
-                session.switch_agent("trust")
-            # Re-enabling unlocks trust again.
-            session.set_sandbox_enabled(True)
-            session.switch_agent("trust")
-            assert session.snapshot().agent_name == "trust"
-            # Persist this trust session to verify restore fallback when sandbox disappears.
+            assert session.snapshot().agent_name == "build"
             engine.save_session(session)
-            # If host sandbox later disappears mid-session, tool dispatch still gates shell.
             monkeypatch.setattr(tool_dispatch, "sandbox_status", lambda: down)
             dec = tool_dispatch._decide_current_permission(
                 session._session_orchestrator,
@@ -742,13 +1143,13 @@ async def test_trust_mode_requires_active_shell_sandbox(
                 {"command": "pytest -q"},
                 approval_mode=session._session_orchestrator.approval_mode,
             )
-            assert dec.result is ToolPermission.CONFIRM
+            assert dec.result is ToolPermission.DENY
             assert dec.stage == "sandbox_gate"
-            assert dec.memorizable is False
+            assert dec.rule_id == "sandbox.required"
         finally:
             await session.close()
 
-    # 3. Restoring a persisted trust session when host sandbox is down falls back to confirm.
+    # 3. Restoring a persisted build session when host sandbox is down clamps to plan.
     monkeypatch.setattr(session_orchestrator, "sandbox_status", lambda: down)
     monkeypatch.setattr(tool_dispatch, "sandbox_status", lambda: down)
 
@@ -756,44 +1157,8 @@ async def test_trust_mode_requires_active_shell_sandbox(
         restored = engine.restore_sessions()
         assert len(restored.sessions) == 1
         restored_session = restored.sessions[0].session
-        assert restored_session.snapshot().agent_name == "confirm"
+        assert restored_session.snapshot().agent_name == "plan"
         await restored_session.close()
-
-
-async def test_trust_mode_blocked_by_real_sandbox_off_env_var(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from on_core._internal.actions.tools.shell.shell import SHELL_TOOL
-    from on_core._internal.loop import tool_dispatch
-    from on_core._internal.state.types import ToolPermission
-
-    ws = tmp_path / "ws"
-    ws.mkdir()
-    monkeypatch.setenv(_sandbox.SANDBOX_ENV_VAR, "off")
-    _sandbox.clear_sandbox_cache()
-    try:
-        assert _sandbox.sandbox_status().enabled is False
-        async with Engine(data_dir=tmp_path / "data_env_off") as engine:
-            engine.save_connection(views.ConnectionInput(name="c", api_key="k", default_model="m"))
-            session = engine.create_session(ws)
-            await session.start()
-            try:
-                with pytest.raises(ValueError, match=_sandbox.SANDBOX_ENV_VAR):
-                    session.switch_agent("trust")
-                dec = tool_dispatch._decide_current_permission(
-                    session._session_orchestrator,
-                    SHELL_TOOL,
-                    {"command": "echo hi"},
-                    approval_mode=session._session_orchestrator.approval_mode,
-                )
-                assert dec.result is ToolPermission.CONFIRM
-                assert dec.memorizable is False
-                assert _sandbox.SANDBOX_ENV_VAR in dec.reason
-            finally:
-                await session.close()
-    finally:
-        _sandbox.clear_sandbox_cache()
 
 
 def _require_real_sandbox(expected_platform: str, expected_backend: str) -> None:
@@ -911,15 +1276,13 @@ async def _assert_posix_sandbox_isolation(shell_bin: str) -> None:
         assert res_tmp.returncode == 0, res_tmp.stderr
         assert not Path(tmp_probe).exists()
 
-        # 7. End-to-end via run_local_shell(): cwd outside workspace cannot widen writes,
-        #    and sandbox_enabled=False actually disables kernel enforcement.
+        # 7. End-to-end via run_local_shell(): cwd outside workspace cannot widen writes.
         via_workdir = outside / "via_workdir.txt"
         res_exec_blocked = await run_local_shell(
             f"echo nope > {q(str(via_workdir))}",
             cwd=outside,
             timeout_s=10.0,
             writable_roots=(ws,),
-            sandbox_enabled=True,
         )
         assert res_exec_blocked.exit_code != 0
         assert not via_workdir.exists()
@@ -930,21 +1293,9 @@ async def _assert_posix_sandbox_isolation(shell_bin: str) -> None:
             cwd=outside,
             timeout_s=10.0,
             writable_roots=(ws,),
-            sandbox_enabled=True,
         )
         assert res_exec_in.exit_code == 0, res_exec_in.output
         assert via_exec_in.read_text(encoding="utf-8") == "exec_ok"
-
-        unsandboxed_file = outside / "unsandboxed_ok.txt"
-        res_exec_off = await run_local_shell(
-            f"printf 'off_ok' > {q(str(unsandboxed_file))}",
-            cwd=outside,
-            timeout_s=10.0,
-            writable_roots=(ws,),
-            sandbox_enabled=False,
-        )
-        assert res_exec_off.exit_code == 0, res_exec_off.output
-        assert unsandboxed_file.read_text(encoding="utf-8") == "off_ok"
 
 
 async def test_real_seatbelt_blocks_writes_outside_workspace() -> None:
@@ -1064,18 +1415,6 @@ async def test_real_mxc_blocks_writes_outside_workspace(
             cwd=outside,
             timeout_s=10.0,
             writable_roots=(ws,),
-            sandbox_enabled=True,
         )
         assert res_exec_blocked.exit_code != 0
         assert not via_workdir.exists()
-
-        unsandboxed_file = outside / "unsandboxed_ok.txt"
-        res_exec_off = await run_local_shell(
-            f'echo off_ok > "{unsandboxed_file}"',
-            cwd=outside,
-            timeout_s=10.0,
-            writable_roots=(ws,),
-            sandbox_enabled=False,
-        )
-        assert res_exec_off.exit_code == 0, res_exec_off.output
-        assert unsandboxed_file.read_text(encoding="utf-8").strip() == "off_ok"

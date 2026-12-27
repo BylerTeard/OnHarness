@@ -25,7 +25,7 @@ class AgentProfile:
 
     prompt_template: str
     max_steps: int
-    approval: ApprovalMode = ApprovalMode.CONFIRM
+    approval: ApprovalMode = ApprovalMode.BUILD
     description: str = ""
 
 
@@ -33,26 +33,16 @@ def default_agent_profiles(
     prompt_template: str,
     max_steps: int,
 ) -> dict[str, AgentProfile]:
-    """Build the built-in trust/confirm/plan roster from caller-supplied inputs."""
+    """Build the built-in build/plan roster from caller-supplied inputs."""
     return {
-        "trust": AgentProfile(
+        "build": AgentProfile(
             prompt_template=prompt_template,
             max_steps=max_steps,
-            approval=ApprovalMode.TRUST,
+            approval=ApprovalMode.BUILD,
             description=(
-                "Trusted mode: READ, WRITE, enabled MCP servers, and shell "
-                "commands run without asking unless a static shell deny/confirm "
-                "rule applies. File write tools remain restricted to the workspace."
-            ),
-        ),
-        "confirm": AgentProfile(
-            prompt_template=prompt_template,
-            max_steps=max_steps,
-            approval=ApprovalMode.CONFIRM,
-            description=(
-                "Default mode: READ/WRITE tools (outside-workspace file writes "
-                "are denied) and enabled MCP servers run automatically; shell "
-                "commands ask for confirmation."
+                "Build mode: READ, WRITE, enabled MCP servers, and sandboxed "
+                "shell commands run without asking unless a static shell "
+                "deny/confirm rule applies. File writes stay inside the workspace."
             ),
         ),
         "plan": AgentProfile(

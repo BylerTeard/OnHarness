@@ -1,8 +1,9 @@
-"""Permissions settings panel: mode matrix plus unified Shell sandbox and rules."""
+"""Permissions settings panel: Shell Sandbox policy tiles and Shell Rules editor."""
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any, cast
 
 import flet as ft
@@ -17,7 +18,6 @@ from .widgets import (
     action_button,
     empty_status,
     pill_tabs,
-    setting_switch,
     tag,
 )
 
@@ -27,31 +27,21 @@ _BUCKET_META: dict[str, tuple[str, str, str]] = {
     "deny": (
         "Deny",
         (
-            "Blocked immediately in Confirm and Trust "
+            "Blocked immediately in Build "
             "(wildcard phrase; * matches args on the same line)."
         ),
         "e.g. terraform destroy or rm -rf /",
     ),
     "confirm": (
         "Ask",
-        "Always asks in Confirm and Trust (never remembered by 'Allow for session').",
+        "Always asks for one-time confirmation in Build.",
         "e.g. git push * --force* or npm publish",
     ),
 }
 
 _MODE_OPTIONS: tuple[tuple[str, str], ...] = (
     ("plan", "Plan"),
-    ("confirm", "Confirm"),
-    ("trust", "Trust"),
-)
-
-# Concise 5x3 overview matching guards/permissions.py.
-_MATRIX_ROWS: tuple[tuple[str, str, str, str], ...] = (
-    ("Built-in read (anywhere)", "allow", "allow", "allow"),
-    ("Built-in write (in project)", "deny", "allow", "allow"),
-    ("Built-in write (outside project)", "deny", "deny", "deny"),
-    ("Shell", "deny", "confirm", "allow"),
-    ("Enabled MCP servers", "deny", "allow", "allow"),
+    ("build", "Build"),
 )
 
 
@@ -159,7 +149,7 @@ def _ProbeField(palette: Palette, on_change: Callable[[str], None]):
             palette,
             key="perm-probe",
             data="perm-probe",
-            hint_text="Test a shell command across Plan / Confirm / Trust (e.g. git push --force)…",
+            hint_text="Test a shell command across Plan / Build (e.g. git push --force)…",
             on_change=lambda e: on_change(str(e.control.value or "")),
         )
     )
@@ -191,149 +181,78 @@ _MemoProbeField = ft.memo(_ProbeField)
 _MemoRuleAddField = ft.memo(_RuleAddField)
 
 
-def _matrix_cell(action: str, palette: Palette) -> ft.Container:
-    fg, bg = _action_colors(action, palette)
-    return ft.Container(
-        width=76,
-        alignment=ft.Alignment.CENTER,
-        content=tag(_action_label(action), fg, bg, palette=palette),
-    )
+@dataclass(frozen=True, slots=True)
+class _SandboxTileSpec:
+    key: str
+    icon: ft.IconData
+    label: str
+    value: str
 
 
-def _matrix_card(
+_SANDBOX_POLICY_TILES: tuple[_SandboxTileSpec, ...] = (
+    _SandboxTileSpec("writable", ft.Icons.FOLDER_OPEN_ROUNDED, "PROJECT & TMP", "Read / Write"),
+    _SandboxTileSpec("outside", ft.Icons.LOCK_OUTLINE_ROUNDED, "OUTSIDE", "Read only"),
+    _SandboxTileSpec("network", ft.Icons.PUBLIC_ROUNDED, "NETWORK", "Allowed"),
+)
+
+
+def _sandbox_tile(
     palette: Palette,
     *,
-    is_default: bool,
-    dirty: bool,
-    sandbox_on: bool = False,
+    spec: _SandboxTileSpec,
+    active: bool,
+    action: ft.Control | None = None,
 ) -> ft.Container:
-    header = ft.Row(
-        [
-            ft.Text(
-                "Action",
-                size=palette.fs(11),
-                weight=ft.FontWeight.W_600,
-                color=palette.text_tertiary,
-                expand=True,
-            ),
-            *[
-                ft.Container(
-                    width=76,
-                    alignment=ft.Alignment.CENTER,
-                    content=ft.Text(
-                        label,
-                        size=palette.fs(11.5),
-                        weight=ft.FontWeight.W_600,
-                        color=palette.text_secondary,
-                    ),
-                )
-                for _mode_id, label in _MODE_OPTIONS
+    """One compact policy tile; ``action`` reserves the top-right control slot."""
+    header_row: list[ft.Control] = [
+        ft.Row(
+            [
+                ft.Icon(
+                    spec.icon,
+                    size=13.5,
+                    color=palette.text_secondary if active else palette.text_tertiary,
+                ),
+                ft.Text(
+                    spec.label,
+                    size=palette.fs(10),
+                    weight=ft.FontWeight.W_600,
+                    color=palette.text_tertiary,
+                    style=ft.TextStyle(letter_spacing=0.6),
+                ),
             ],
-        ],
-        spacing=8,
-    )
-    rows: list[ft.Control] = [header, ft.Divider(height=1, thickness=1, color=palette.border)]
-    for label, plan_act, confirm_act, trust_act in _MATRIX_ROWS:
-        label_parts: list[ft.Control] = [
-            ft.Text(
-                label,
-                size=palette.fs(12.5),
-                color=palette.text,
-            )
-        ]
-        if label == "Shell":
-            sb_color = palette.green if sandbox_on else palette.yellow
-            sb_label = "Sandboxed" if sandbox_on else "No sandbox"
-            label_parts.append(
-                tag(
-                    sb_label,
-                    sb_color,
-                    ft.Colors.with_opacity(0.12, sb_color),
-                    palette=palette,
-                )
-            )
-        elif label == "Enabled MCP servers":
-            label_parts.append(
-                tag(
-                    "No sandbox",
-                    palette.text_tertiary,
-                    ft.Colors.with_opacity(0.1, palette.text_tertiary),
-                    palette=palette,
-                )
-            )
-        rows.append(
-            ft.Row(
-                [
-                    ft.Row(
-                        label_parts,
-                        spacing=8,
-                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                        expand=True,
-                    ),
-                    _matrix_cell(plan_act, palette),
-                    _matrix_cell(confirm_act, palette),
-                    _matrix_cell(trust_act, palette),
-                ],
-                spacing=8,
-                vertical_alignment=ft.CrossAxisAlignment.CENTER,
-            )
-        )
-    return _card(
-        palette,
-        [
-            ft.Row(
-                [
-                    ft.Column(
-                        [
-                            ft.Row(
-                                [
-                                    ft.Icon(
-                                        ft.Icons.SHIELD_OUTLINED,
-                                        size=15,
-                                        color=palette.accent,
-                                    ),
-                                    ft.Text(
-                                        "Permissions",
-                                        size=palette.fs(15),
-                                        weight=ft.FontWeight.W_600,
-                                        color=palette.text,
-                                    ),
-                                ],
-                                spacing=7,
-                                tight=True,
-                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                            ),
-                            ft.Text(
-                                "Default behavior across Plan, Confirm, and Trust. "
-                                "Trust runs shell without asking; only static Shell Rules "
-                                "below apply.",
-                                size=palette.fs(12),
-                                color=palette.text_secondary,
-                            ),
-                        ],
-                        spacing=4,
-                        tight=True,
-                        expand=True,
-                    ),
-                    _status_badge(palette, is_default=is_default, dirty=dirty),
-                ],
-                spacing=12,
-                vertical_alignment=ft.CrossAxisAlignment.CENTER,
-            ),
-            ft.Container(
-                bgcolor=palette.code_bg,
-                border=ft.Border.all(1, palette.border),
-                border_radius=8,
-                padding=ft.Padding.symmetric(horizontal=14, vertical=12),
-                content=ft.Column(rows, spacing=10, tight=True),
-            ),
-            ft.Text(
-                "Memory writes run in Confirm & Trust. "
-                "Shell sandbox and rules apply only to Shell.",
-                size=palette.fs(11.5),
-                color=palette.text_tertiary,
-            ),
-        ],
+            spacing=6,
+            tight=True,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            expand=True,
+        ),
+    ]
+    if action is not None:
+        header_row.append(action)
+    return ft.Container(
+        key=f"sandbox-tile-{spec.key}",
+        expand=True,
+        bgcolor=palette.code_bg,
+        border=ft.Border.all(1, palette.border),
+        border_radius=10,
+        padding=ft.Padding.symmetric(horizontal=14, vertical=12),
+        opacity=1.0 if active else 0.55,
+        content=ft.Column(
+            [
+                ft.Row(
+                    header_row,
+                    spacing=6,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                ),
+                ft.Text(
+                    spec.value if active else "Inactive",
+                    size=palette.fs(13.5),
+                    weight=ft.FontWeight.W_600,
+                    color=palette.text if active else palette.text_secondary,
+                ),
+            ],
+            spacing=6,
+            tight=True,
+        ),
     )
 
 
@@ -341,102 +260,81 @@ def _sandbox_card(
     palette: Palette,
     *,
     sandbox: Any | None,
-    sandbox_enabled: bool,
-    on_sandbox: Callable[[bool], None] | None,
     installing: bool = False,
-    install_progress: str = "",
-    install_status: tuple[str, bool] = ("", False),
-    on_install: Callable[[object], Awaitable[None]] | None = None,
+    install_message: str = "",
+    on_install: Callable[[object], None] | None = None,
 ) -> ft.Container:
     available = bool(sandbox is not None and getattr(sandbox, "enabled", False))
     installable = bool(sandbox is not None and getattr(sandbox, "installable", False))
-    sandbox_on = available and bool(sandbox_enabled)
     raw_backend = str(getattr(sandbox, "backend", "") or "").strip()
     backend = "MXC" if raw_backend.lower() == "mxc" else raw_backend.title()
     reason = str(getattr(sandbox, "reason", "") or "").strip()
-    can_toggle = available and on_sandbox is not None
     can_install = (not available) and installable and (on_install is not None)
 
-    if sandbox_on:
-        color = palette.green
-        badge = f"On · {backend}" if backend else "On"
-        detail = (
-            "Applies immediately to this chat. Limits shell writes to project & tmp "
-            "(reads & network allowed)."
-        )
-    elif available:
-        color = palette.yellow
-        badge = "Off"
-        detail = "Applies immediately to this chat. Shell can write outside project."
+    if available:
+        icon_data = ft.Icons.SHIELD_OUTLINED
+        icon_color = palette.text_secondary
+        icon_bg = palette.code_bg
+        badge = backend or "Active"
+        badge_fg = palette.text_secondary
+        badge_bg = palette.code_bg
+        subtitle = ""
     else:
-        color = palette.yellow
+        icon_data = ft.Icons.WARNING_AMBER_ROUNDED
+        icon_color = palette.yellow
+        icon_bg = ft.Colors.with_opacity(0.12, palette.yellow)
         badge = "Not installed" if installable else "Unavailable"
-        detail = (
-            f"{reason}. Shell can write outside project."
-            if reason
-            else "Not supported on this OS. Shell can write outside project."
-        )
+        badge_fg = palette.yellow
+        badge_bg = ft.Colors.with_opacity(0.14, palette.yellow)
+        subtitle = f"{reason} · Plan only" if reason else "Plan mode only"
 
     info_controls: list[ft.Control] = [
         ft.Row(
             [
                 ft.Text(
                     "Shell Sandbox",
-                    size=palette.fs(14.5),
+                    size=palette.fs(15),
                     weight=ft.FontWeight.W_600,
                     color=palette.text,
                 ),
-                tag(
-                    badge,
-                    color,
-                    ft.Colors.with_opacity(0.14, color),
-                    palette=palette,
-                ),
+                tag(badge, badge_fg, badge_bg, palette=palette),
             ],
             spacing=8,
             tight=True,
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
-        ),
-        ft.Text(
-            detail,
-            size=palette.fs(12),
-            color=palette.text_secondary,
-        ),
+        )
     ]
-    install_msg, install_err = install_status
-    if install_msg and not installing:
+    if subtitle:
+        info_controls.append(ft.Text(subtitle, size=palette.fs(11.5), color=palette.text_secondary))
+    if install_message and not installing and not available:
         info_controls.append(
             ft.Text(
-                install_msg,
+                install_message,
                 size=palette.fs(11.5),
                 weight=ft.FontWeight.W_500,
-                color=palette.red if install_err else palette.green,
+                color=palette.red,
             )
         )
 
-    row_controls: list[ft.Control] = [
-        ft.Icon(ft.Icons.TERMINAL_ROUNDED, size=17, color=color),
-        ft.Column(
-            info_controls,
-            spacing=3,
-            tight=True,
-            expand=True,
+    header_controls: list[ft.Control] = [
+        ft.Container(
+            width=30,
+            height=30,
+            border_radius=8,
+            bgcolor=icon_bg,
+            border=ft.Border.all(
+                1,
+                palette.border if available else ft.Colors.with_opacity(0.28, palette.yellow),
+            ),
+            alignment=ft.Alignment.CENTER,
+            content=ft.Icon(icon_data, size=15.5, color=icon_color),
         ),
+        ft.Column(info_controls, spacing=2, tight=True, expand=True),
     ]
-    if can_toggle:
-        row_controls.append(
-            setting_switch(
-                palette,
-                value=sandbox_on,
-                scale=0.82,
-                track_on_color=color,
-                on_change=lambda e: on_sandbox(bool(e.control.value)),
-            )
-        )
-    elif can_install:
-        row_controls.append(
+    if can_install:
+        header_controls.append(
             ft.FilledButton(
-                install_progress if installing else "Install MXC",
+                (install_message or "Downloading MXC…") if installing else "Install MXC",
                 icon=(None if installing else ft.Icons.DOWNLOAD_ROUNDED),
                 bgcolor=palette.accent,
                 color=palette.accent_text,
@@ -454,14 +352,22 @@ def _sandbox_card(
                 on_click=on_install,
             )
         )
+
     return _card(
         palette,
         [
             ft.Row(
-                row_controls,
-                spacing=12,
+                header_controls,
+                spacing=11,
                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
-            )
+            ),
+            ft.Row(
+                [
+                    _sandbox_tile(palette, spec=spec, active=available)
+                    for spec in _SANDBOX_POLICY_TILES
+                ],
+                spacing=10,
+            ),
         ],
     )
 
@@ -472,10 +378,9 @@ def PermissionsPanel(
     *,
     permissions: Any | None = None,
     sandbox: Any | None = None,
-    sandbox_enabled: bool = True,
-    on_sandbox: Callable[[bool], None] | None = None,
-    on_install_sandbox: Callable[[Callable[[str], None] | None], Awaitable[tuple[str, bool]]]
-    | None = None,
+    sandbox_installing: bool = False,
+    sandbox_install_message: str = "",
+    on_install_sandbox: Callable[[], None] | None = None,
     on_open_config_folder: Callable[[], None] | None = None,
     on_save: Callable[[Mapping[str, Sequence[str]]], tuple[str, bool]] | None = None,
     on_reload: Callable[[], tuple[str, bool]] | None = None,
@@ -510,21 +415,6 @@ def PermissionsPanel(
     sync_nonce, set_sync_nonce = ft.use_state(0)
     probe_cmd, set_probe_cmd = ft.use_state("")
     status, set_status = ft.use_state(empty_status)
-    installing_sb, set_installing_sb = ft.use_state(False)
-    install_progress, set_install_progress = ft.use_state("Connecting…")
-    install_status, set_install_status = ft.use_state(empty_status)
-
-    async def handle_install_sandbox(_e: object = None) -> None:
-        if on_install_sandbox is None or installing_sb:
-            return
-        set_installing_sb(True)
-        set_install_progress("Connecting…")
-        set_install_status(empty_status())
-        try:
-            result = await on_install_sandbox(set_install_progress)
-            set_install_status(result)
-        finally:
-            set_installing_sb(False)
 
     last_saved_ref = ft.use_ref(saved_commands)
     force_sync_ref = ft.use_ref(False)
@@ -662,9 +552,6 @@ def PermissionsPanel(
                 )
             )
 
-    sandbox_available = bool(sandbox is not None and getattr(sandbox, "enabled", False))
-    sandbox_on = sandbox_available and bool(sandbox_enabled)
-
     preview_controls: list[ft.Control] = [
         ft.Text(
             "Test a Command",
@@ -747,23 +634,32 @@ def PermissionsPanel(
     rules_controls: list[ft.Control] = [
         ft.Row(
             [
+                ft.Container(
+                    width=30,
+                    height=30,
+                    border_radius=8,
+                    bgcolor=palette.code_bg,
+                    border=ft.Border.all(1, palette.border),
+                    alignment=ft.Alignment.CENTER,
+                    content=ft.Icon(
+                        ft.Icons.TERMINAL_ROUNDED,
+                        size=15.5,
+                        color=palette.text_secondary,
+                    ),
+                ),
                 ft.Column(
                     [
                         ft.Row(
                             [
-                                ft.Icon(
-                                    ft.Icons.TERMINAL_ROUNDED,
-                                    size=15,
-                                    color=palette.accent,
-                                ),
                                 ft.Text(
                                     "Shell Rules",
                                     size=palette.fs(15),
                                     weight=ft.FontWeight.W_600,
                                     color=palette.text,
                                 ),
+                                _status_badge(palette, is_default=is_default, dirty=dirty),
                             ],
-                            spacing=7,
+                            spacing=8,
                             tight=True,
                             vertical_alignment=ft.CrossAxisAlignment.CENTER,
                         ),
@@ -779,7 +675,7 @@ def PermissionsPanel(
                 ),
                 ft.Row(header_actions, spacing=6, tight=True),
             ],
-            spacing=12,
+            spacing=11,
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
         ),
         ft.Row(
@@ -849,18 +745,13 @@ def PermissionsPanel(
             _sandbox_card(
                 palette,
                 sandbox=sandbox,
-                sandbox_enabled=sandbox_enabled,
-                on_sandbox=on_sandbox,
-                installing=installing_sb,
-                install_progress=install_progress,
-                install_status=install_status,
-                on_install=(handle_install_sandbox if on_install_sandbox is not None else None),
-            ),
-            _matrix_card(
-                palette,
-                is_default=is_default,
-                dirty=dirty,
-                sandbox_on=sandbox_on,
+                installing=sandbox_installing,
+                install_message=sandbox_install_message,
+                on_install=(
+                    (lambda _e: on_install_sandbox())
+                    if on_install_sandbox is not None
+                    else None
+                ),
             ),
             _card(palette, rules_controls),
         ],

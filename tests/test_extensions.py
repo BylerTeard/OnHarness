@@ -171,7 +171,7 @@ async def test_mcp_meta_tools_dispatch_and_permission_matrix(tmp_path: Path) -> 
     ws.mkdir()
 
     # Permissions matrix: mcp_list is read (always allowed); mcp_call runs
-    # automatically for enabled servers in confirm/trust and is denied in plan.
+    # automatically for enabled servers in build and is denied in plan.
     call_args = {"server": "srv", "tool": "ping"}
     assert (
         decide_permission(MCP_LIST_TOOL, {}, workspace=ws, mode=ApprovalMode.PLAN).result
@@ -182,15 +182,11 @@ async def test_mcp_meta_tools_dispatch_and_permission_matrix(tmp_path: Path) -> 
         is ToolPermission.DENY
     )
     assert (
-        decide_permission(MCP_LIST_TOOL, {}, workspace=ws, mode=ApprovalMode.CONFIRM).result
+        decide_permission(MCP_LIST_TOOL, {}, workspace=ws, mode=ApprovalMode.BUILD).result
         is ToolPermission.ALLOW
     )
     assert (
-        decide_permission(MCP_CALL_TOOL, call_args, workspace=ws, mode=ApprovalMode.CONFIRM).result
-        is ToolPermission.ALLOW
-    )
-    assert (
-        decide_permission(MCP_CALL_TOOL, call_args, workspace=ws, mode=ApprovalMode.TRUST).result
+        decide_permission(MCP_CALL_TOOL, call_args, workspace=ws, mode=ApprovalMode.BUILD).result
         is ToolPermission.ALLOW
     )
 
