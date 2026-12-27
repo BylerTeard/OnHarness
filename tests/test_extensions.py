@@ -9,6 +9,7 @@ import pytest
 from on_core import Engine, events, views
 from on_core._internal.actions.mcp import parse_mcp_server_spec
 from on_core._internal.loop.tool_dispatch import call_tool_function
+from on_core._internal.state.skills import parse_skill_meta, split_frontmatter
 
 
 async def test_hooks_veto_prepend_error_isolation_and_removal(tmp_path: Path) -> None:
@@ -91,6 +92,40 @@ async def test_memory_crud_dedup_project_isolation_and_subscribe(tmp_path: Path)
         engine.delete_memory(proj.id, workspace=ws)
         assert engine.memories(workspace=ws) == ()
         unsub()
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+def test_skill_frontmatter_uses_only_markdown_line_breaks(newline: str) -> None:
+    body = "a\u2028b\u2029c\x85d\ve\ff\x1cg\x1dh\x1ei"
+    text = newline.join(["---", "name: demo", "description: test", "---", "", body, "end"])
+    _, parsed, line = split_frontmatter(text)
+    assert (parsed, line) == (f"{body}\nend", 6)
+
+
+def test_skill_frontmatter_does_not_end_at_a_unicode_separator() -> None:
+    with pytest.raises(ValueError, match="missing closing"):
+        split_frontmatter("---\nname: demo\ndescription: a\u2028---\nbody")
+
+
+@pytest.mark.parametrize(
+    "name, description, missing",
+    [
+        ("null", "test", "name"),
+        ("demo", "null", "description"),
+        ("demo", "~", "description"),
+        ("demo", "", "description"),
+    ],
+)
+def test_skill_frontmatter_rejects_nulls(name: str, description: str, missing: str) -> None:
+    text = f"---\nname: {name}\ndescription: {description}\n---\nbody"
+    with pytest.raises(ValueError, match=f"field '{missing}' is required"):
+        parse_skill_meta(text, Path(name), "user")
+
+
+def test_skill_frontmatter_keeps_quoted_nulls_and_other_scalars_as_text() -> None:
+    text = "---\nname: on\ndescription: 'null'\nversion: 001\n---\nbody"
+    fields, _, _ = split_frontmatter(text)
+    assert fields == {"name": "on", "description": "null", "version": "001"}
 
 
 async def test_skills_project_override_and_custom_data_dir(tmp_path: Path) -> None:

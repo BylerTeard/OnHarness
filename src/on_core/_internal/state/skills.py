@@ -90,11 +90,20 @@ relative to the selected skill's base directory, not `cwd`.
 """
 
 
+class _FrontmatterLoader(yaml.BaseLoader):
+    """Recognize YAML nulls while keeping other scalars such as on and 001 as text."""
+
+    yaml_implicit_resolvers = yaml.SafeLoader.yaml_implicit_resolvers
+
+
+_FrontmatterLoader.add_constructor("tag:yaml.org,2002:null", yaml.SafeLoader.construct_yaml_null)
+
+
 def split_frontmatter(text: str) -> tuple[dict[str, str], str, int]:
     """Split SKILL.md into fields, body, and the body's 1-based start line."""
     text = text.removeprefix("\ufeff")
-    lines = text.splitlines()
-    if not lines or lines[0].rstrip() != "---":
+    lines = re.split(r"\r\n?|\n", text)
+    if lines[0].rstrip() != "---":
         raise ValueError("missing opening '---' frontmatter delimiter")
     closing = None
     for index in range(1, len(lines)):
@@ -107,7 +116,7 @@ def split_frontmatter(text: str) -> tuple[dict[str, str], str, int]:
     if len(raw) > FRONTMATTER_MAX_CHARS:
         raise ValueError("frontmatter is too large")
     try:
-        data = yaml.load(raw, Loader=yaml.BaseLoader) or {}
+        data = yaml.load(raw, Loader=_FrontmatterLoader) or {}
     except yaml.YAMLError as exc:
         raise ValueError(f"invalid frontmatter: {exc}") from exc
     except RecursionError as exc:
