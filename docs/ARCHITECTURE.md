@@ -77,7 +77,7 @@ Tracing Section 1's **"Shanghai Weather → Rainy-Day Weekend Plan"** from start
    initializes Messages and static tool_schemas, and binds the session bridge (loop/session_bridge.py).
 
 3. Parse, queue & start                   (input/commands.py · loop/queue.py · loop/session_orchestrator.py)
-   You ask "Should I bring an umbrella today?" → commands router intercepts / commands and validates @ files → TurnQueue queues to avoid races → SessionOrchestrator starts run_turn.
+   You ask "Should I bring an umbrella today?" → commands router intercepts / commands (plain prompts pass through; @file completion uses workspace index) → TurnQueue queues to avoid races → SessionOrchestrator starts run_turn.
 
 4. Turn loop: run_turn                    (loop/turn.py · input/ · model/ · guards/ · actions/)
    Append the question & current status into Messages, then run the ReAct loop (until final reply or step limit):
@@ -256,7 +256,7 @@ Messages
 - **Prompt Caching & static/dynamic separation (`prompt.py` · `agent.py`)**: The 2-turn trace above shows why ordering matters for KV prefix caching. When Turn 2 asks *"make a rainy-weekend plan and save `plan.md`"*, as long as the leading `[system]`, static `tool_schemas`, and Turn 1 messages (`"Shanghai"` + `"moderate rain"`) match **byte for byte**, provider APIs reuse cached computations and process only the new lines (just like any Turn 3 follow-up edit) — **changing even one character near the top invalidates the entire cached suffix**.
   - Therefore `prompt.py` enforces strict static/dynamic separation: core rules, workspace `AGENTS.md`, and the skill index & memory snapshot sourced from `state/` stay fixed in the leading `system prompt` and are **never rewritten during normal turns or memory edits** (only when the user explicitly switches agent modes), while dynamic per-turn state sits in the trailing status note.
 - **Compaction**: As you follow up on tomorrow's rain, alternate bookstores, and timeline tweaks in `plan.md`, the message list grows steadily. When approaching the window threshold (or hitting a provider overflow error), compaction asks the model to distill older exploration turns (such as early location chatter and discarded venue candidates) into a dense summary while ensuring current policy state remains in place.
-- **User input parsing & `@file` safety (`commands.py`)**: Raw user text first passes through `input/commands.py` — `/` slash commands route locally to session controls (`/compact`, `/clear`, `/agent`) instead of leaking to the model, while `@` file mentions (such as `@plan.md`) are validated against workspace and `.git` boundaries and turned into lightweight reminders to read on demand rather than overflowing the context window with raw file dumps.
+- **User input parsing & `@file` completion (`commands.py`)**: Raw user text first passes through `input/commands.py` — `/` slash commands route locally to session controls (`/compact`, `/clear`, `/agent`) instead of leaking to the model, while plain prompts pass through verbatim. Workspace-only `@` completion helps users insert exact relative paths (skipping hidden/`.git` entries), and the system prompt instructs the model to resolve `@path` under `cwd` with `read` on demand rather than stuffing raw files into the prompt.
 
 ### 4.5 Capabilities & Actions (`_internal/actions/`)
 

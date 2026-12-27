@@ -1368,3 +1368,219 @@ async def test_mid_turn_sandbox_disable_still_gates_trust_turn_shell(
             assert confirm_prompts == [("shell", "sandbox_gate", "sandbox.inactive_confirm", False)]
         finally:
             await session.close()
+
+
+async def test_prompts_with_at_tokens_pass_through_to_model(tmp_path: Path) -> None:
+    """Issue #28: emails, decorators, punctuation, and @path pass through without being dropped."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    plan_file = ws / "plan.md"
+    plan_file.write_text("# Plan\nship it\n", encoding="utf-8")
+    (ws / "README.md").write_text("# Readme\n", encoding="utf-8")
+    (ws / "sub").mkdir()
+    (ws / "sub" / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (ws / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (ws / ".hidden").mkdir()
+    (ws / ".hidden" / "secret.py").write_text("k = 2\n", encoding="utf-8")
+    git_dir = ws / ".git"
+    git_dir.mkdir()
+    (git_dir / "config").write_text("[core]\n", encoding="utf-8")
+
+    prompts = [
+        "Explain the @dataclass decorator",
+        "Email me at user@example.com",
+        "check (@README.md)",
+        "Check @../secret.txt and @.git/config",
+        "@",
+        "@@",
+        "请看下@plan.md，再对照user@example.com。",
+        "@dataclass\nclass Foo:\n    x: int",
+        "Install @scope/pkg@1.2.3 from https://user@host/repo",
+        "  Check @README.md!  ",
+    ]
+
+    async with Engine(data_dir=tmp_path / "d_at") as engine:
+        engine.save_connection(views.ConnectionInput(name="c", api_key="k", default_model="m"))
+        session = engine.create_session(ws)
+        runtime = session._session_orchestrator
+        replies: list[tuple[dict[str, object], dict[str, int] | None, str | None]] = [
+            (
+                {"role": "assistant", "content": f"reply-{idx}"},
+                {"prompt_tokens": 40, "completion_tokens": 5},
+                "stop",
+            )
+            for idx in range(len(prompts))
+        ]
+        # Extra turn: model receives `@plan.md,` and invokes `read` tool on it.
+        replies.extend(
+            [
+                (
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call-read-plan",
+                                "type": "function",
+                                "function": {
+                                    "name": "read",
+                                    "arguments": json.dumps({"path": str(plan_file)}),
+                                },
+                            }
+                        ],
+                    },
+                    {"prompt_tokens": 60, "completion_tokens": 10},
+                    "tool_calls",
+                ),
+                (
+                    {"role": "assistant", "content": "read-plan-done"},
+                    {"prompt_tokens": 90, "completion_tokens": 5},
+                    "stop",
+                ),
+            ]
+        )
+        fake = FakeLLM(replies)
+        runtime.llm_client = fake
+        seen_events: list[events.SessionEvent] = []
+        await session.start(on_event=seen_events.append)
+        try:
+            # 1. System prompt explains @path workspace references.
+            sys_prompt = str(runtime._messages.messages[0]["content"])
+            assert "`@path`" in sys_prompt
+
+            # 2. Workspace @ completion includes nested files, strips leading @,
+            #    and excludes hidden files / .git.
+            all_suggestions = session.suggest_files("")
+            assert "plan.md" in session.suggest_files("plan")
+            assert any("app.py" in p for p in session.suggest_files("@app"))
+            assert not any(".git" in p for p in all_suggestions)
+            assert not any(".env" in p for p in all_suggestions)
+            assert not any(".hidden" in p for p in all_suggestions)
+
+            # 3. Every @ prompt reaches the model intact and is stored in history.
+            for idx, prompt in enumerate(prompts):
+                answer = await session.submit(prompt)
+                assert answer == f"reply-{idx}"
+
+            # 4. Model can read the @-referenced file in a tool round and create/see new files.
+            (ws / "fresh.txt").write_text("new\n", encoding="utf-8")
+            assert await session.submit("Check @plan.md, then summarize") == "read-plan-done"
+            # Turn boundary invalidated the cached file index so fresh.txt is now suggested.
+            assert "fresh.txt" in session.suggest_files("fresh")
+
+            assert len(fake.requests) == len(prompts) + 2
+            assert not any(
+                isinstance(e, events.NoticeSessionEvent) and "Error:" in e.text
+                for e in seen_events
+            )
+            finished = [e for e in seen_events if isinstance(e, events.TurnFinishedSessionEvent)]
+            assert len(finished) == len(prompts) + 1
+            assert all(e.error is None and not e.cancelled for e in finished)
+
+            stored_user_texts = [
+                str(m.get("content", ""))
+                for m in runtime._messages.messages
+                if m.get("role") == "user"
+            ]
+            for prompt in prompts:
+                assert prompt.strip() in stored_user_texts
+            assert "Check @plan.md, then summarize" in stored_user_texts
+            # Confirm read tool actually received plan.md contents.
+            tool_msgs = [
+                str(m.get("content", ""))
+                for m in fake.requests[-1]
+                if m.get("role") == "tool"
+            ]
+            assert any("ship it" in msg for msg in tool_msgs)
+        finally:
+            await session.close()
+
+
+async def test_batched_at_prompts_and_input_interpreter_commands(tmp_path: Path) -> None:
+    """Queued batches with @ tokens stay intact and slash commands still route locally."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "plan.md").write_text("plan\n", encoding="utf-8")
+
+    entered_turn1 = asyncio.Event()
+    release_turn1 = asyncio.Event()
+
+    async def gate_turn1(_msgs: list[dict[str, object]]) -> None:
+        if not entered_turn1.is_set():
+            entered_turn1.set()
+            await release_turn1.wait()
+
+    async with Engine(data_dir=tmp_path / "d_at_batch") as engine:
+        engine.save_connection(views.ConnectionInput(name="c", api_key="k", default_model="m"))
+        session = engine.create_session(ws)
+        runtime = session._session_orchestrator
+        fake = FakeLLM(
+            [
+                (
+                    {"role": "assistant", "content": "first-done"},
+                    {"prompt_tokens": 30, "completion_tokens": 5},
+                    "stop",
+                ),
+                (
+                    {"role": "assistant", "content": "batch-done"},
+                    {"prompt_tokens": 60, "completion_tokens": 5},
+                    "stop",
+                ),
+            ],
+            on_call=gate_turn1,
+        )
+        runtime.llm_client = fake
+        seen_events: list[events.SessionEvent] = []
+        await session.start(on_event=seen_events.append)
+        try:
+            # Start turn 1 and queue two @ prompts while busy so they batch together.
+            f1 = session.submit("start @decorator")
+            await entered_turn1.wait()
+            f2 = session.submit("Email user@example.com")
+            f3 = session.submit("Check @plan.md, and (@missing)")
+            release_turn1.set()
+
+            assert await f1 == "first-done"
+            assert await f2 == "batch-done"
+            assert await f3 == "batch-done"
+
+            # Both queued prompts arrived together in request 2 without error notices.
+            assert len(fake.requests) == 2
+            batch_user_msgs = [
+                str(m.get("content", ""))
+                for m in fake.requests[1]
+                if m.get("role") == "user"
+            ]
+            assert "Email user@example.com" in batch_user_msgs
+            assert "Check @plan.md, and (@missing)" in batch_user_msgs
+            assert not any(
+                isinstance(e, events.NoticeSessionEvent) and "Error:" in e.text
+                for e in seen_events
+            )
+
+            # Direct InputInterpreter.handle() passes plain @ prompts and routes slash commands.
+            interp = runtime._input_interpreter
+            assert interp is not None
+            for raw in ("Explain @dataclass", "user@example.com", "  @foo\x00bar  "):
+                out = await interp.handle(raw)
+                assert out.note is None
+                assert out.prompt == raw.strip()
+
+            help_out = await interp.handle("/help")
+            assert help_out.prompt is None and help_out.note and "/agent" in help_out.note
+            sub_out = await interp.handle("/agent")
+            assert (
+                sub_out.prompt is None
+                and sub_out.note
+                and "requires a subcommand" in sub_out.note
+            )
+            bad_out = await interp.handle("/nonexistent")
+            assert bad_out.prompt is None and bad_out.note and "unknown command" in bad_out.note
+            plan_out = await interp.handle("/agent/plan")
+            assert plan_out.prompt is None and session.snapshot().agent_name == "plan"
+
+            # Blank input is still rejected synchronously by submit().
+            with pytest.raises(ValueError, match="non-empty"):
+                session.submit("   ")
+        finally:
+            await session.close()

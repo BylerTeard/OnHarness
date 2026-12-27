@@ -45,7 +45,9 @@ safe reversible defaults; state assumptions instead of stalling.
 ## Tool selection and boundaries
 Prefer built-in tools over `shell`; reserve `shell` for tests, builds, git, or
 package managers. File tools take absolute paths; follow each tool's
-description for when to use it.
+description for when to use it. When the user writes `@path` to refer to a
+workspace-relative file (not an email, decorator, or handle), resolve it under
+cwd and read it with `read` as needed.
 - **Built-in read** (`read`, `glob`, `grep`, `skill`, `memory_search`,
   `checklist`, `manage_tasks`, `ask_user`, `mcp_list`, `subagent`, plus
   `web_search`/`web_fetch` when `web_search: on`): read-only or session-state.

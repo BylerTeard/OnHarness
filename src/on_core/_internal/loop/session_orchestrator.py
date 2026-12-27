@@ -734,9 +734,9 @@ class SessionOrchestrator:
             if command_batch:
                 result = await self._run_command_batch(batch[0])
             else:
-                prepared = self._prepare_prompt_batch(batch)
-                if prepared:
-                    result = await self.run_prompts(prepared)
+                prompts = tuple(text for raw in batch if (text := raw.strip()))
+                if prompts:
+                    result = await self.run_prompts(prompts)
         except asyncio.CancelledError:
             cancelled = True
             raise
@@ -818,25 +818,6 @@ class SessionOrchestrator:
             self._bridge.emit(TurnFinishedSessionEvent(cancelled=cancelled, error=error))
 
         return lambda: _resolve(result, raised)
-
-    def _prepare_prompt_batch(self, batch: tuple[str, ...]) -> tuple[str, ...]:
-        """Expand @file mentions for one batch; report invalid ones as notices."""
-        interpreter = self._input_interpreter
-        if interpreter is None:
-            return batch
-        collected: list[str] = []
-        notes: list[str] = []
-        for raw_prompt in batch:
-            text = raw_prompt.strip()
-            if not text:
-                continue
-            try:
-                collected.append(interpreter.prepare_prompt(text))
-            except ValueError as exc:
-                notes.append(f"Error: {exc}")
-        for note in notes:
-            self._emit_notice(note)
-        return tuple(collected)
 
     async def _run_command_batch(self, text: str) -> str | None:
         """Interpret and run one slash command (or its returned prompt)."""

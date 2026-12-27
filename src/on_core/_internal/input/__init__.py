@@ -1,7 +1,7 @@
 """Input layer: user input parsing and full model input assembly.
 
 Owns both user-side input normalization and the model's full context window:
-- commands.py: slash-command tree and ``@file`` mention validation/completion
+- commands.py: slash-command tree and workspace ``@`` file completion
 - messages.py: conversation message history (``Messages``), compaction, and
   token/cache accounting
 - tool_schemas.py: static model-facing tool schemas derived directly from

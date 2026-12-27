@@ -1,18 +1,18 @@
-"""Input interpretation: path commands and @file mentions for composer text.
+"""Input interpretation: slash commands and workspace file completion.
 
-``InputInterpreter`` owns the command tree, mention validation, prompt rendering,
-and the file-completion index. Only leaf commands execute; intermediate nodes
-exist to provide hierarchical completion. SessionOrchestrator injects no-argument
-handlers and runs the resulting prompt, so this module never imports session.
+``InputInterpreter`` owns the slash-command tree and the workspace file index
+used for ``@`` completion. Only leaf commands execute; intermediate nodes exist
+to provide hierarchical completion. SessionOrchestrator injects no-argument
+handlers and runs any resulting prompt, so this module never imports session.
 
-@file and /skill are reminders: they point the model at files/skills to load
-through the read/skill tools rather than stuffing their content into the prompt.
+Plain prompts pass through untouched—the system prompt explains ``@path`` as a
+workspace-relative reference for the model to read on demand, so ordinary ``@``
+tokens (emails, decorators, handles, punctuation) are never rejected.
 """
 
 from __future__ import annotations
 
 import os
-import re
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from functools import partial
@@ -68,7 +68,7 @@ def _command_children(spec: CommandSpec) -> tuple[CommandSpec, ...]:
 
 
 # ===========================================================================
-# File mentions (project-level)
+# File completion index (project-level)
 # ===========================================================================
 
 
@@ -76,43 +76,6 @@ _SUGGEST_LIMIT = 50
 # Bound the cached file index so a huge tree cannot grow memory without limit;
 # @ completion only ever shows the first few matches anyway.
 _FILE_INDEX_LIMIT = 20_000
-_MENTION_RE = re.compile(r"@([^\s@]+)")
-
-
-def _parse_mentions(text: str) -> list[str]:
-    """Extract whitespace-delimited @paths; completion inserts exact paths."""
-    return [match.group(1) for match in _MENTION_RE.finditer(text)]
-
-
-def _resolve_mention(path: str, workspace: Path) -> str:
-    """Validate one workspace file and return its relative path.
-
-    This is a reminder, not content: the model reads the referenced file itself
-    through the read tool. Invalid paths raise ValueError for the interpreter
-    to normalize into a note.
-    """
-    root = workspace.resolve()
-    target = (root / path).resolve()
-    if not target.is_relative_to(root):
-        raise ValueError(f"@{path} is outside the workspace")
-    rel = target.relative_to(root)
-    if any(part.casefold() == ".git" for part in rel.parts):
-        raise ValueError(f"@{path} targets a protected path")
-    if not target.is_file():
-        raise ValueError(f"@{path} is not a file")
-    return str(rel)
-
-
-def _render_prompt(text: str, refs: list[str]) -> str:
-    """Keep the user's text intact and append the referenced-files reminder."""
-    if not refs:
-        return text
-    listing = "\n".join(f"- {ref}" for ref in refs)
-    return (
-        f"{text}\n\n<referenced-files>\n"
-        f"Read these workspace files with the read tool as needed:\n"
-        f"{listing}\n</referenced-files>"
-    )
 
 
 def _build_file_index(workspace: Path) -> list[str]:
@@ -187,16 +150,6 @@ class InputInterpreter:
         """Refresh completion after a turn may have changed workspace files."""
         self._file_index = None
 
-    def prepare_prompt(self, text: str) -> str:
-        """Expand @file mentions in one non-command prompt.
-
-        Raises ValueError for an invalid or out-of-workspace mention.
-        """
-        refs = [_resolve_mention(path, self._workspace) for path in _parse_mentions(text)]
-        # A file mentioned twice is listed once, in first-seen order.
-        refs = list(dict.fromkeys(refs))
-        return _render_prompt(text, refs)
-
     async def handle(self, text: str) -> InputOutcome:
         text = text.strip()
         if is_command(text):
@@ -221,11 +174,7 @@ class InputInterpreter:
                 # Normalize handler failure into a note, like tool dispatch.
                 return InputOutcome(note=f"Error: {type(exc).__name__}: {exc}")
 
-        try:
-            prompt = self.prepare_prompt(text)
-        except ValueError as exc:
-            return InputOutcome(note=f"Error: {exc}")
-        return InputOutcome(prompt=prompt)
+        return InputOutcome(prompt=text)
 
 
 # ---- Slash command registration ----
