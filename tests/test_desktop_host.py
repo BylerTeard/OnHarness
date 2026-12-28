@@ -602,6 +602,49 @@ async def test_delete_session_lands_on_blank_draft_and_ignores_draft(tmp_path: P
             await host._shutdown()
 
 
+@pytest.mark.parametrize("draft", ["/", "See @"])
+async def test_open_settings_dismisses_chat_autocomplete(tmp_path: Path, draft: str) -> None:
+    (tmp_path / "note.txt").touch()
+    page = FakePage()
+    async with Engine() as engine:
+        host = DesktopHost(
+            page,  # type: ignore[arg-type]
+            engine,
+            DesktopConfig(),
+            tmp_path / "desktop.json",
+            fallback_workspace=tmp_path,
+        )
+        try:
+            await host.mount()
+            await host._open_session(tmp_path)
+            other = ft.Text("unrelated overlay")
+            page.overlay.append(other)
+            host.on_composer_change(draft)
+            assert host._suggestions is not None
+            value = host._suggestions.items[0].value
+            assert host._dropdown in page.overlay
+
+            host.open_settings()
+            assert page.overlay == [other]
+            assert not host._snapshot().suggestions_open
+
+            # Late composer events and arrow keys must not bring back the overlay.
+            host.on_composer_change("@")
+            page.on_keyboard_event(
+                ft.KeyboardEvent("key", page, "Arrow Down", False, False, False, False)
+            )
+            host.pick_suggestion(value)
+            assert page.overlay == [other]
+            assert host._page == "settings"
+            assert host._composer_text == draft
+
+            host.close_page()
+            host.on_composer_change(draft)
+            assert host._dropdown in page.overlay
+        finally:
+            await host._shutdown()
+
+
 async def test_clicking_active_sidebar_row_returns_to_chat_from_settings(
     tmp_path: Path,
 ) -> None:
