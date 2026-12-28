@@ -14,8 +14,11 @@ from on_core import Engine
 from on_core._internal.actions.tools.files._line_endings import detect_uniform_file_newline
 from on_core._internal.actions.tools.files.edit import edit_file, write_file
 from on_core._internal.actions.tools.files.grep import (
+    _MAX_EXPANDED_INCLUDE_CHARS,
+    _MAX_EXPANDED_INCLUDE_PATTERNS,
     GREP_MAX_LIMIT,
     GREP_TOOL,
+    _expand_braces,
     grep_files,
 )
 from on_core._internal.actions.tools.shell._executor import run_local_shell
@@ -463,6 +466,49 @@ def test_grep_clamps_limit_to_max_limit(tmp_path: Path) -> None:
     out = grep_files("needle", str(target), limit=1_000_000_000)
     assert out.startswith(f"Found {GREP_MAX_LIMIT} matches\n")
     assert f"showing first {GREP_MAX_LIMIT} results" in out
+
+
+def test_grep_include_brace_expansion_is_bounded(tmp_path: Path) -> None:
+    # Normal, multi-group, nested, and plain patterns keep exact behavior.
+    assert _expand_braces("*.py") == ["*.py"]
+    assert _expand_braces("*.{ts,tsx}") == ["*.ts", "*.tsx"]
+    assert _expand_braces("{src,test}/*.{js,ts}") == [
+        "src/*.js",
+        "src/*.ts",
+        "test/*.js",
+        "test/*.ts",
+    ]
+    # Nested braces preserve existing innermost-first expansion behavior.
+    assert _expand_braces("{a,{b,c}}") == ["a", "b", "a", "c"]
+
+    # Exact pattern-count limit is allowed (2**8 == 256).
+    assert len(_expand_braces("{a,b}" * 8)) == _MAX_EXPANDED_INCLUDE_PATTERNS
+
+    # Pattern-count cap triggers even when total expanded chars stay small (2**9 == 512).
+    with pytest.raises(ValueError, match="too many patterns"):
+        _expand_braces("{a,b}" * 9)
+
+    # Exponential group explosion fails cleanly before allocating millions of strings.
+    bomb = "{a,b,c,d,e,f,g,h,i,j}" * 6
+    with pytest.raises(ValueError, match="size limit"):
+        _expand_braces(bomb)
+
+    # Input length cap and expanded total-char cap both trigger independently.
+    with pytest.raises(ValueError, match="too long"):
+        _expand_braces("a" * (_MAX_EXPANDED_INCLUDE_CHARS + 1))
+
+    wide_parts = ",".join(f"p{i}" for i in range(17))
+    with pytest.raises(ValueError, match="size limit"):
+        _expand_braces("x" * 1000 + "{" + wide_parts + "}")
+
+    # End-to-end grep_files honors valid brace filters and rejects explosive ones.
+    (tmp_path / "keep.py").write_text("needle\n", encoding="utf-8")
+    (tmp_path / "keep.ts").write_text("needle\n", encoding="utf-8")
+    (tmp_path / "skip.txt").write_text("needle\n", encoding="utf-8")
+    out = grep_files("needle", str(tmp_path), include="*.{py,ts}")
+    assert "keep.py" in out and "keep.ts" in out and "skip.txt" not in out
+    with pytest.raises(ValueError, match="too many patterns|size limit"):
+        grep_files("needle", str(tmp_path), include=bomb)
 
 
 async def test_large_tool_output_spills_to_outputs_dir(tmp_path: Path) -> None:
