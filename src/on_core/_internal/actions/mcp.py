@@ -522,7 +522,9 @@ class _ServerConnection:
                             connect=self.config.connect_timeout_s,
                             read=max(self.config.timeout_s, 300.0),
                         ),
-                        follow_redirects=True,
+                        # mcp 2.3+ enforces same-origin redirects itself; keep
+                        # client-level auto-redirects off for defense in depth.
+                        follow_redirects=False,
                     )
                     await stack.enter_async_context(http_client)
                     read, write = await stack.enter_async_context(
