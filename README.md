@@ -8,6 +8,8 @@ Desktop AI agent harness built from scratch in Python. Bring your own model and 
   <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&amp;logoColor=white&amp;style=flat-square" alt="Python 3.11+">
   <img src="https://img.shields.io/badge/Flet-1.2%2B-02569B?style=flat-square" alt="Flet 1.2+">
   <img src="https://img.shields.io/badge/API-OpenAI--compatible-412991?style=flat-square" alt="OpenAI-compatible APIs">
+  <img src="https://img.shields.io/badge/Shell-sandboxed-0F766E?style=flat-square" alt="Sandboxed shell">
+  <img src="https://img.shields.io/badge/Features-MCP%20%C2%B7%20Skills%20%C2%B7%20Memory-0891B2?style=flat-square" alt="MCP, Skills, Memory">
   <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="MIT License">
   <img src="https://img.shields.io/badge/status-early%20development-orange?style=flat-square" alt="Early development">
 </p>
