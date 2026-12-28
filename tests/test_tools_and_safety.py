@@ -218,15 +218,30 @@ def test_web_fetch_rejects_non_http_urls(bad_url: str) -> None:
         ("169.254.169.254", False),
         ("::1", False),
         ("93.184.216.34", True),
+        ("2606:4700::1111", True),
+        # IPv4 embedded in IPv6 is judged by the IPv4 target.
+        ("::ffff:127.0.0.1", False),
+        ("::ffff:93.184.216.34", True),
+        ("::ffff:0:127.0.0.1", False),
+        ("::127.0.0.1", False),
+        ("64:ff9b::127.0.0.1", False),
+        ("64:ff9b::10.0.0.1", False),
+        ("64:ff9b::169.254.169.254", False),
+        ("64:ff9b::93.184.216.34", True),
+        # Local-use NAT64, 6to4, and Teredo are never public.
+        ("64:ff9b:1::93.184.216.34", False),
+        ("2002:7f00:1::1", False),
+        ("2001:0:7f00:1::1", False),
     ],
 )
 def test_web_fetch_public_address_classification(ip: str, expected: bool) -> None:
     assert _is_public_address(ip) is expected
 
 
-async def test_web_fetch_blocks_dns_resolving_to_private_host() -> None:
+@pytest.mark.parametrize("address", ["127.0.0.1", "64:ff9b::a9fe:a9fe"])
+async def test_web_fetch_blocks_dns_resolving_to_private_host(address: str) -> None:
     async def private_resolver(_host: str, _port: int) -> list[str]:
-        return ["127.0.0.1"]
+        return [address]
 
     parts = _validate_url("https://public.example/page")
     with pytest.raises(ValueError):

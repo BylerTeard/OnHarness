@@ -39,6 +39,18 @@ TEXT_TYPES = frozenset(
     }
 )
 _LOCAL_SUFFIXES = (".localhost", ".local", ".internal", ".localdomain")
+# IPv6 ranges that carry an IPv4 address in their low 32 bits.
+_IPV4_EMBEDDED_NETWORKS = (
+    ipaddress.IPv6Network("::ffff:0:0/96"),  # IPv4-mapped
+    ipaddress.IPv6Network("::ffff:0:0:0/96"),  # IPv4-translated
+    ipaddress.IPv6Network("::/96"),  # IPv4-compatible (deprecated)
+    ipaddress.IPv6Network("64:ff9b::/96"),  # NAT64 well-known prefix
+)
+# Never public, but Python before 3.11.10 and 3.12.0-3.12.3 report them as global.
+_NON_PUBLIC_NETWORKS = (
+    ipaddress.IPv6Network("64:ff9b:1::/48"),  # local-use NAT64
+    ipaddress.IPv6Network("2002::/16"),  # 6to4
+)
 
 _HEADERS = {
     "User-Agent": "OnHarness/0.1",
@@ -91,10 +103,13 @@ def _is_public_address(address: str) -> bool:
         ip = ipaddress.ip_address(address)
     except ValueError:
         return False
-    # IPv4-mapped IPv6 (::ffff:a.b.c.d) must be judged by its IPv4 target.
-    mapped = getattr(ip, "ipv4_mapped", None)
-    if mapped is not None:
-        return mapped.is_global
+    if isinstance(ip, ipaddress.IPv6Address):
+        if any(ip in network for network in _NON_PUBLIC_NETWORKS):
+            return False
+        # Judge an embedded IPv4 address by its target. Rejecting the NAT64
+        # prefix outright would block IPv4-only sites on DNS64 networks.
+        if any(ip in network for network in _IPV4_EMBEDDED_NETWORKS):
+            return ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF).is_global
     return ip.is_global
 
 
