@@ -208,7 +208,8 @@ async def run_turn(
                     detail = (
                         "The provider's content filter stopped this response; it may be incomplete."
                     )
-                return f"{text}\n\n({detail})".strip()
+                answer = f"{text}\n\n({detail})".strip()
+                return answer
 
             # A complete reply is saved. With no tool calls it is the final
             # answer; otherwise its tools run and the loop asks the model again.

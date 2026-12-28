@@ -28,6 +28,28 @@ from on_core._internal.input.tool_schemas import (
 from on_core._internal.state.checklist import ChecklistItemInternal
 
 
+@pytest.mark.parametrize("finish_reason", ["length", "content_filter"])
+async def test_stop_hook_receives_truncated_answer(tmp_path: Path, finish_reason: str) -> None:
+    fake = FakeLLM([({"role": "assistant", "content": "Partial reply"}, None, finish_reason)])
+    seen: list[events.HookEvent] = []
+
+    async with Engine() as engine:
+        engine.save_connection(views.ConnectionInput(name="c", api_key="k", default_model="m"))
+        engine.add_hook("stop", seen.append)
+        session = engine.create_session(tmp_path)
+        session._session_orchestrator.llm_client = fake
+        await session.start()
+        try:
+            answer = await session.submit("question")
+        finally:
+            await session.close()
+
+    assert answer.startswith("Partial reply\n\n(")
+    assert len(seen) == 1
+    assert isinstance(seen[0], events.StopHookEvent)
+    assert seen[0].answer == answer
+
+
 async def test_turn_emits_typed_events_and_deep_copies_tool_args(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     ws.mkdir()
