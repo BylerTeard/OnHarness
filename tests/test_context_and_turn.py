@@ -416,6 +416,118 @@ async def test_mutating_tools_stay_serial_when_emitted_together(
     assert tool_contents == [f"wrote:{name}.txt:{name}" for name in names]
 
 
+@pytest.mark.parametrize(
+    "failure",
+    ["null_byte_path", "too_deep_to_copy", "too_deep_to_parse", "unencodable_output"],
+)
+async def test_failing_serial_call_still_records_a_result(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    from dataclasses import replace
+
+    from on_core._internal.actions.tools.files.edit import WRITE_TOOL
+    from on_core._internal.loop import session_orchestrator, tool_dispatch
+    from on_core._internal.primitives.sandbox import SandboxStatus
+
+    active_sb = lambda: SandboxStatus(enabled=True, backend="seatbelt")  # noqa: E731
+    monkeypatch.setattr(session_orchestrator, "sandbox_status", active_sb)
+    monkeypatch.setattr(tool_dispatch, "sandbox_status", active_sb)
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    note = ws / "note.txt"
+    note.write_text("hello world\n", encoding="utf-8")
+
+    async def unencodable_write(path: str, content: str) -> str:
+        padding = "x" * WRITE_TOOL.max_output_chars
+        return f"{padding}\ud800{padding}"
+
+    def nested(depth: int) -> str:
+        return "[" * depth + "]" * depth
+
+    name, arguments = {
+        "null_byte_path": ("write", json.dumps({"path": f"{note}\0", "content": "x"})),
+        "too_deep_to_copy": ("write", f'{{"path": {nested(600)}}}'),
+        "too_deep_to_parse": ("shell", f'{{"command": {nested(100_000)}}}'),
+        "unencodable_output": ("write", json.dumps({"path": str(note), "content": "x"})),
+    }[failure]
+    read_arguments = json.dumps({"path": str(note)})
+    calls = [
+        ("call-1", "read", read_arguments),
+        ("call-2", name, arguments),
+        ("call-3", "read", read_arguments),
+    ]
+    fake = FakeLLM(
+        [
+            (
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": tool_name, "arguments": raw},
+                        }
+                        for call_id, tool_name, raw in calls
+                    ],
+                },
+                {"prompt_tokens": 50, "completion_tokens": 10},
+                "tool_calls",
+            ),
+            (
+                {"role": "assistant", "content": "recovered"},
+                {"prompt_tokens": 80, "completion_tokens": 5},
+                "stop",
+            ),
+        ]
+    )
+    seen: list[events.SessionEvent] = []
+    post_hooks: list[events.HookEvent] = []
+
+    async with Engine() as engine:
+        engine.save_connection(
+            views.ConnectionInput(name="c", api_key="k", default_model="m")
+        )
+        engine.add_hook("post_tool_use", post_hooks.append)
+        session = engine.create_session(ws)
+        runtime = session._session_orchestrator
+        runtime.tools["write"] = replace(WRITE_TOOL, func=unencodable_write)
+        runtime.llm_client = fake
+        await session.start(on_event=seen.append)
+        try:
+            assert await session.submit("go") == "recovered"
+            engine.save_session(session)
+        finally:
+            await session.close()
+
+    # The failed call is answered in place, and the calls around it still run.
+    tool_messages = [m for m in fake.requests[1] if m.get("role") == "tool"]
+    assert [m["tool_call_id"] for m in tool_messages] == ["call-1", "call-2", "call-3"]
+    assert "hello world" in tool_messages[0]["content"]
+    assert "hello world" in tool_messages[2]["content"]
+
+    # The UI and hooks see the text that went into history, not a cancellation.
+    failed = tool_messages[1]["content"]
+    assert failed != tool_dispatch.CANCELLED_TOOL_RESULT
+    results = [e for e in seen if isinstance(e, events.ToolResultSessionEvent)]
+    assert [e.result for e in results if e.tool_call_id == "call-2"] == [failed]
+    reported = [e for e in post_hooks if e.tool_call_id == "call-2"]
+    if failure.startswith("too_deep"):
+        assert reported == []
+    else:
+        assert [e.result for e in reported] == [failed]
+    if failure == "unencodable_output":
+        assert reported[0].executed is True
+
+    async with Engine() as engine:
+        restored = engine.restore_sessions()
+        assert restored.warnings == ()
+        assert len(restored.sessions) == 1
+
+
 async def test_shell_parallel_opt_in_runs_concurrently_and_default_stays_serial(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
