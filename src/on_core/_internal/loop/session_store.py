@@ -226,6 +226,8 @@ def clear_outputs(outputs_dir: Path) -> None:
 
 def write_spill_text(path: Path, text: str) -> None:
     """Write oversized tool output to a private spill file (best-effort)."""
+    # Encode before creating the file so lone surrogates never leave a 0-byte file.
+    data = text.encode("utf-8")
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         path.parent.chmod(0o700)
@@ -236,5 +238,5 @@ def write_spill_text(path: Path, text: str) -> None:
         os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
         0o600,
     )
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(text)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(data)
