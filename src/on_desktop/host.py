@@ -155,6 +155,7 @@ class _SessionEntry:
     busy: bool = False
     unseen: bool = False
     last_active_at: float = 0.0
+    created_seq: int = 0
     activity_started: float | None = None
     activity_last_seconds: int | None = None
     work_finished_seconds: int | None = None
@@ -205,13 +206,17 @@ class DesktopHost:
         self.engine = engine
         self._entries: dict[str, _SessionEntry] = {}
         self._active_id = ""
-        for item in restored:
+        self._next_created_seq = 1
+        for seq, item in enumerate(reversed(restored), start=1):
+            # Restored items arrive newest-created first; assign higher seq to newer ones.
+            self._next_created_seq = seq + 1
             self._register_entry(
                 item.session,
                 transcript=item.transcript,
                 title=item.title,
                 last_active_at=item.last_active_at,
                 persisted=True,
+                created_seq=seq,
             )
         self.desktop_config = desktop_config
         self.desktop_path = desktop_path
@@ -286,7 +291,11 @@ class DesktopHost:
         last_active_at: float | None = None,
         draft: bool = False,
         persisted: bool = False,
+        created_seq: int | None = None,
     ) -> _SessionEntry:
+        if created_seq is None:
+            created_seq = self._next_created_seq
+            self._next_created_seq += 1
         entry = _SessionEntry(
             session=session,
             transcript=transcript if transcript is not None else Transcript([]),
@@ -294,6 +303,7 @@ class DesktopHost:
             last_active_at=(last_active_at if last_active_at is not None else time.time()),
             draft=draft,
             persisted=persisted,
+            created_seq=created_seq,
         )
         entry.stream = TranscriptStream(lambda mutator: self._apply_transcript(entry, mutator))
         self._entries[session.session_id] = entry
@@ -457,7 +467,12 @@ class DesktopHost:
         projects: list[ProjectItem] = []
         for key in ordered_keys:
             ws_path = Path(key)
-            proj_tabs = tuple(sessions_by_key.get(key, ()))
+            proj_tabs = tuple(
+                sorted(
+                    sessions_by_key.get(key, ()),
+                    key=lambda tab: (-self._entries[tab.id].created_seq, tab.id),
+                )
+            )
             projects.append(
                 ProjectItem(
                     name=ws_path.name or key,
@@ -1735,6 +1750,9 @@ class DesktopHost:
         if self._closing:
             return
         self._page = "settings"
+        if self._suggestions is not None:
+            self._suggestions = None
+            self._render_dropdown()
         self._settings_panel = panel
         self._invalidate_memory_cache()
         self._refresh()
@@ -1765,6 +1783,8 @@ class DesktopHost:
         the seed), so IME composition is never disturbed. Suggestions render as
         a separate list, not by patching the field.
         """
+        if self._page != "chat":
+            return
         self._composer_text = text
         self._suggestions = self._compute_suggestions(text)
         self._highlight = 0
@@ -1856,7 +1876,7 @@ class DesktopHost:
             if 0 <= index < len(ids):
                 self.switch_session(ids[index])
             return
-        if self._suggestions is None or not self._suggestions.items:
+        if self._page != "chat" or self._suggestions is None or not self._suggestions.items:
             return
         key = e.key.lower().replace(" ", "")
         count = len(self._suggestions.items)

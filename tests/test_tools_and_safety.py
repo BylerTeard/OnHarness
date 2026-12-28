@@ -13,7 +13,14 @@ import pytest
 from on_core import Engine
 from on_core._internal.actions.tools.files._line_endings import detect_uniform_file_newline
 from on_core._internal.actions.tools.files.edit import edit_file, write_file
-from on_core._internal.actions.tools.files.grep import grep_files
+from on_core._internal.actions.tools.files.grep import (
+    _MAX_EXPANDED_INCLUDE_CHARS,
+    _MAX_EXPANDED_INCLUDE_PATTERNS,
+    GREP_MAX_LIMIT,
+    GREP_TOOL,
+    _expand_braces,
+    grep_files,
+)
 from on_core._internal.actions.tools.shell._executor import run_local_shell
 from on_core._internal.actions.tools.web._fetch import (
     MAX_REDIRECTS,
@@ -147,6 +154,48 @@ async def test_shell_executor_stdin_does_not_inherit_harness_fd0(tmp_path: Path)
     assert result.output == ""
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX background pipe semantics")
+async def test_shell_executor_drains_surviving_background_writer_without_deadlock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #22: post-exit drain detaches in discard mode so writers never block or leak fds."""
+    from on_core._internal.actions.tools.shell import _executor
+
+    monkeypatch.setattr(_executor, "_EXIT_DRAIN_GRACE_S", 0.2)
+    # Bypass Linux bwrap (--unshare-pid / --die-with-parent), which kills the
+    # entire namespace when bash exits before a surviving writer can run.
+    monkeypatch.setattr(_executor, "wrap_command", lambda argv, _roots: tuple(argv))
+    marker = tmp_path / "done.txt"
+    writer = tmp_path / "writer.py"
+    writer.write_text(
+        "import sys, time\n"
+        "time.sleep(0.5)\n"
+        "sys.stdout.write('x' * 400_000)\n"
+        "sys.stdout.flush()\n"
+        f"open({str(marker)!r}, 'w', encoding='utf-8').write('ok')\n",
+        encoding="utf-8",
+    )
+    before_fds = len(os.listdir("/dev/fd")) if Path("/dev/fd").is_dir() else None
+    result = await run_local_shell(
+        f"{sys.executable} {writer} & echo started",
+        tmp_path,
+        timeout_s=5,
+    )
+    assert result.timed_out is False
+    assert result.exit_code == 0
+    assert result.output == "started\n"
+
+    # Wait for the surviving writer to finish writing past pipe capacity and exit.
+    for _ in range(50):
+        if marker.exists() and not _executor._BACKGROUND_DRAIN_TASKS:
+            break
+        await asyncio.sleep(0.05)
+    assert marker.read_text(encoding="utf-8") == "ok"
+    assert not _executor._BACKGROUND_DRAIN_TASKS
+    if before_fds is not None:
+        assert len(os.listdir("/dev/fd")) == before_fds
+
+
 @pytest.mark.parametrize(
     "bad_url",
     [
@@ -169,15 +218,30 @@ def test_web_fetch_rejects_non_http_urls(bad_url: str) -> None:
         ("169.254.169.254", False),
         ("::1", False),
         ("93.184.216.34", True),
+        ("2606:4700::1111", True),
+        # IPv4 embedded in IPv6 is judged by the IPv4 target.
+        ("::ffff:127.0.0.1", False),
+        ("::ffff:93.184.216.34", True),
+        ("::ffff:0:127.0.0.1", False),
+        ("::127.0.0.1", False),
+        ("64:ff9b::127.0.0.1", False),
+        ("64:ff9b::10.0.0.1", False),
+        ("64:ff9b::169.254.169.254", False),
+        ("64:ff9b::93.184.216.34", True),
+        # Local-use NAT64, 6to4, and Teredo are never public.
+        ("64:ff9b:1::93.184.216.34", False),
+        ("2002:7f00:1::1", False),
+        ("2001:0:7f00:1::1", False),
     ],
 )
 def test_web_fetch_public_address_classification(ip: str, expected: bool) -> None:
     assert _is_public_address(ip) is expected
 
 
-async def test_web_fetch_blocks_dns_resolving_to_private_host() -> None:
+@pytest.mark.parametrize("address", ["127.0.0.1", "64:ff9b::a9fe:a9fe"])
+async def test_web_fetch_blocks_dns_resolving_to_private_host(address: str) -> None:
     async def private_resolver(_host: str, _port: int) -> list[str]:
-        return ["127.0.0.1"]
+        return [address]
 
     parts = _validate_url("https://public.example/page")
     with pytest.raises(ValueError):
@@ -404,6 +468,62 @@ def test_grep_and_write_do_not_block_on_fifo_or_non_regular_files(tmp_path: Path
     # write through a symlink to a regular file still works.
     write_file(str(regular_link), "updated\n")
     assert regular.read_text(encoding="utf-8") == "updated\n"
+
+
+def test_grep_clamps_limit_to_max_limit(tmp_path: Path) -> None:
+    limit_schema = GREP_TOOL.parameters["properties"]["limit"]
+    assert limit_schema["maximum"] == GREP_MAX_LIMIT
+    assert f"max {GREP_MAX_LIMIT}" in limit_schema["description"]
+
+    target = tmp_path / "many.txt"
+    target.write_text("needle\n" * (GREP_MAX_LIMIT + 5), encoding="utf-8")
+
+    out = grep_files("needle", str(target), limit=1_000_000_000)
+    assert out.startswith(f"Found {GREP_MAX_LIMIT} matches\n")
+    assert f"showing first {GREP_MAX_LIMIT} results" in out
+
+
+def test_grep_include_brace_expansion_is_bounded(tmp_path: Path) -> None:
+    # Normal, multi-group, nested, and plain patterns keep exact behavior.
+    assert _expand_braces("*.py") == ["*.py"]
+    assert _expand_braces("*.{ts,tsx}") == ["*.ts", "*.tsx"]
+    assert _expand_braces("{src,test}/*.{js,ts}") == [
+        "src/*.js",
+        "src/*.ts",
+        "test/*.js",
+        "test/*.ts",
+    ]
+    # Nested braces preserve existing innermost-first expansion behavior.
+    assert _expand_braces("{a,{b,c}}") == ["a", "b", "a", "c"]
+
+    # Exact pattern-count limit is allowed (2**8 == 256).
+    assert len(_expand_braces("{a,b}" * 8)) == _MAX_EXPANDED_INCLUDE_PATTERNS
+
+    # Pattern-count cap triggers even when total expanded chars stay small (2**9 == 512).
+    with pytest.raises(ValueError, match="too many patterns"):
+        _expand_braces("{a,b}" * 9)
+
+    # Exponential group explosion fails cleanly before allocating millions of strings.
+    bomb = "{a,b,c,d,e,f,g,h,i,j}" * 6
+    with pytest.raises(ValueError, match="size limit"):
+        _expand_braces(bomb)
+
+    # Input length cap and expanded total-char cap both trigger independently.
+    with pytest.raises(ValueError, match="too long"):
+        _expand_braces("a" * (_MAX_EXPANDED_INCLUDE_CHARS + 1))
+
+    wide_parts = ",".join(f"p{i}" for i in range(17))
+    with pytest.raises(ValueError, match="size limit"):
+        _expand_braces("x" * 1000 + "{" + wide_parts + "}")
+
+    # End-to-end grep_files honors valid brace filters and rejects explosive ones.
+    (tmp_path / "keep.py").write_text("needle\n", encoding="utf-8")
+    (tmp_path / "keep.ts").write_text("needle\n", encoding="utf-8")
+    (tmp_path / "skip.txt").write_text("needle\n", encoding="utf-8")
+    out = grep_files("needle", str(tmp_path), include="*.{py,ts}")
+    assert "keep.py" in out and "keep.ts" in out and "skip.txt" not in out
+    with pytest.raises(ValueError, match="too many patterns|size limit"):
+        grep_files("needle", str(tmp_path), include=bomb)
 
 
 async def test_large_tool_output_spills_to_outputs_dir(tmp_path: Path) -> None:

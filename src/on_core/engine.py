@@ -343,6 +343,8 @@ class Engine:
         )
         self._sessions: dict[str, Session] = {}
         self._state: Literal["created", "running", "terminated"] = "created"
+        self._lifecycle_lock = asyncio.Lock()
+        self._shutdown_complete = False
 
     def _on_config_store_changed(
         self,
@@ -494,27 +496,36 @@ class Engine:
         Returns:
             ``tuple[str, ...]`` of non-fatal startup warnings (empty when clean).
         """
-        if self._state == "terminated":
-            raise RuntimeError("Engine is terminated")
-        if self._state == "running":
-            return ()
-        perm_warnings = _permissions_store.ensure_and_load_permissions(
-            self._paths.permissions_path
-        )
-        memory_warnings = _memory.load_warnings(self._paths.memories_dir)
-        sb = await asyncio.to_thread(_sandbox.sandbox_status)
-        sb_warn = _sandbox.sandbox_warning(sb)
-        sandbox_warnings = (sb_warn,) if sb_warn else ()
-        try:
-            mcp_warnings = await self._mcp.start()
-        except BaseException:
+        async with self._lifecycle_lock:
+            if self._state == "terminated":
+                raise RuntimeError("Engine is terminated")
+            if self._state == "running":
+                return ()
+            perm_warnings = _permissions_store.ensure_and_load_permissions(
+                self._paths.permissions_path
+            )
+            memory_warnings = _memory.load_warnings(self._paths.memories_dir)
+            sb = await asyncio.to_thread(_sandbox.sandbox_status)
+            sb_warn = _sandbox.sandbox_warning(sb)
+            sandbox_warnings = (sb_warn,) if sb_warn else ()
+            if self._state == "terminated":
+                raise RuntimeError("Engine is terminated")
             try:
-                await self._mcp.close()
-            except Exception:  # noqa: BLE001 - best-effort startup rollback
-                pass
-            raise
-        self._state = "running"
-        return (*sandbox_warnings, *perm_warnings, *memory_warnings, *mcp_warnings)
+                mcp_warnings = await self._mcp.start()
+            except BaseException:
+                try:
+                    await self._mcp.close()
+                except Exception:  # noqa: BLE001 - best-effort startup rollback
+                    pass
+                raise
+            if self._state == "terminated":
+                try:
+                    await self._mcp.close()
+                except Exception:  # noqa: BLE001 - best-effort shutdown rollback
+                    pass
+                raise RuntimeError("Engine is terminated")
+            self._state = "running"
+            return (*sandbox_warnings, *perm_warnings, *memory_warnings, *mcp_warnings)
 
     async def shutdown(self) -> None:
         """Close every remaining active session owned by this Engine, then shut down MCP.
@@ -526,22 +537,24 @@ class Engine:
         :class:`Session` handles become inert closed tombstones and are
         detached from this engine; frontends should drop those references.
         """
-        if self._state == "terminated":
-            return
         self._state = "terminated"
-        for session in list(self._sessions.values()):
+        async with self._lifecycle_lock:
+            if self._shutdown_complete:
+                return
+            for session_id, session in list(self._sessions.items()):
+                try:
+                    await session.close()
+                except Exception:  # noqa: BLE001 - best-effort cleanup across sessions
+                    pass
+                self._sessions.pop(session_id, None)
+            self._unsubscribe_config_store()
+            self._unsubscribe_memory_changes()
+            self._change_listeners.clear()
             try:
-                await session.close()
-            except Exception:  # noqa: BLE001 - best-effort cleanup across sessions
-                pass
-        self._sessions.clear()
-        self._unsubscribe_config_store()
-        self._unsubscribe_memory_changes()
-        self._change_listeners.clear()
-        try:
-            await self._mcp.close()
-        finally:
-            await _internal.drain_retired_clients()
+                await self._mcp.close()
+            finally:
+                await _internal.drain_retired_clients()
+            self._shutdown_complete = True
 
     async def __aenter__(self) -> Engine:
         await self.start()
@@ -846,16 +859,16 @@ class Engine:
 
         Returns:
             :class:`views.RestoreSessionsOutput` containing:
-            - ``sessions``: ``tuple[views.RestoredSessionOutput, ...]`` in creation
-              order, each pairing a live ``Session`` handle with the host
-              ``metadata`` passed to :meth:`save_session`.
+            - ``sessions``: ``tuple[views.RestoredSessionOutput, ...]`` ordered
+              most recently created first, each pairing a live ``Session``
+              handle with the host ``metadata`` passed to :meth:`save_session`.
             - ``warnings``: ``tuple[str, ...]`` of non-fatal restore notices.
         """
         self._require_running()
         fallback = Path(fallback_workspace).expanduser() if fallback_workspace is not None else None
         warnings: list[str] = []
         sessions_dir = self._paths.sessions_dir
-        order = _session_store.read_index(sessions_dir, warnings)
+        order = _session_store.discover_session_ids(sessions_dir)
         sessions: list[views.RestoredSessionOutput] = []
 
         for session_id in order:
@@ -895,12 +908,11 @@ class Engine:
         session: Session | str,
         metadata: Mapping[str, object] | None = None,
     ) -> None:
-        """Atomically persist one tracked idle primary session and keep creation order in sync.
+        """Atomically persist one tracked idle primary session.
 
-        Writes the session record **first** and updates ``index.json``
-        **second** so a crash between writes never leaves the index pointing at
-        a missing record. New sessions are automatically appended to the end of
-        the saved creation order; already-indexed sessions keep their position.
+        Sessions are discovered directly from disk in most-recently-created
+        order (using each record's preserved ``created_at`` timestamp), so
+        there is no shared ``index.json`` file to drift or corrupt.
 
         Args:
             session: A live primary :class:`Session` owned by this ``Engine``,
@@ -928,14 +940,12 @@ class Engine:
         )
 
     def delete_session(self, session_id: str) -> None:
-        """Delete one persisted session and remove it from the saved index.
+        """Delete one persisted session from disk.
 
         Refuses deletion while a tracked live session is actively running a
-        turn. Updates ``index.json`` **first** and deletes the record file
-        **second** so a crash between writes never leaves the index pointing at
-        a deleted record. Missing record files are ignored. Deleting does not
-        close or detach a live :class:`Session`; callers that own one should
-        close it separately.
+        turn. Missing record files are ignored. Deleting does not close or
+        detach a live :class:`Session`; callers that own one should close it
+        separately.
 
         Args:
             session_id: Persisted session id string.

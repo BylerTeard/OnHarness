@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -9,7 +10,7 @@ import pytest
 from on_core import Engine, events, views
 from on_core._internal.actions.mcp import parse_mcp_server_spec
 from on_core._internal.loop.tool_dispatch import call_tool_function
-from on_core._internal.state.skills import parse_skill_meta, split_frontmatter
+from on_core._internal.state.skills import entries, parse_skill_meta, split_frontmatter
 
 
 async def test_hooks_veto_prepend_error_isolation_and_removal(tmp_path: Path) -> None:
@@ -94,6 +95,155 @@ async def test_memory_crud_dedup_project_isolation_and_subscribe(tmp_path: Path)
         unsub()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX symlink permissions")
+async def test_project_memory_rejects_symlinks_and_workspace_escape(tmp_path: Path) -> None:
+    import json
+    import stat
+
+    from on_core._internal.state import memory as _memory
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside.chmod(0o755)
+    outside_before_mode = stat.S_IMODE(outside.stat().st_mode)
+
+    mem_id = "0123456789ab"
+    outside_file = outside / f"{mem_id}.json"
+    secret_payload = {
+        "version": 1,
+        "id": mem_id,
+        "content": "secret outside workspace",
+        "scope": "project",
+        "project": "",
+        "kind": "fact",
+        "tags": [],
+        "pinned": False,
+        "source": "manual",
+        "source_session_id": "",
+        "created_at": 1.0,
+        "updated_at": 1.0,
+    }
+
+    # 1. Symlinked .on-harness dir inside workspace.
+    ws1 = tmp_path / "ws1"
+    ws1.mkdir()
+    ws1_key = str(ws1.resolve())
+    secret_payload["project"] = ws1_key
+    outside_file.write_text(json.dumps(secret_payload), encoding="utf-8")
+    (ws1 / ".on-harness").symlink_to(outside)
+
+    proj_dir1 = _memory.project_memories_dir(ws1)
+    entries1, warnings1 = _memory.load_entries(
+        proj_dir1,
+        expected_scope=_memory.MemoryScope.PROJECT,
+        expected_project=ws1_key,
+    )
+    assert entries1 == ()
+    assert any("symlink" in w for w in warnings1)
+    entry1 = _memory.MemoryEntry(
+        id=mem_id,
+        content="attempt",
+        scope=_memory.MemoryScope.PROJECT,
+        project=ws1_key,
+        kind=_memory.MemoryKind.FACT,
+        tags=(),
+        pinned=False,
+        source=_memory.MemorySource.MANUAL,
+        source_session_id="",
+        created_at=1.0,
+        updated_at=1.0,
+    )
+    with pytest.raises(ValueError, match="symlink"):
+        _memory.write_entry(proj_dir1, entry1)
+    with pytest.raises(ValueError, match="symlink"):
+        _memory.delete_entry(proj_dir1, mem_id, workspace=ws1_key)
+    assert outside_file.exists()
+    assert stat.S_IMODE(outside.stat().st_mode) == outside_before_mode
+
+    # 2. Symlinked .on-harness/memories dir (including via Engine.save_memory).
+    ws2 = tmp_path / "ws2"
+    (ws2 / ".on-harness").mkdir(parents=True)
+    ws2_key = str(ws2.resolve())
+    secret_payload["project"] = ws2_key
+    outside_file.write_text(json.dumps(secret_payload), encoding="utf-8")
+    (ws2 / ".on-harness" / "memories").symlink_to(outside)
+
+    proj_dir2 = _memory.project_memories_dir(ws2)
+    entries2, warnings2 = _memory.load_entries(
+        proj_dir2,
+        expected_scope=_memory.MemoryScope.PROJECT,
+        expected_project=ws2_key,
+    )
+    assert entries2 == ()
+    assert any("symlink" in w for w in warnings2)
+    async with Engine() as engine:
+        with pytest.raises(ValueError, match="symlink"):
+            engine.save_memory(
+                views.MemoryInput(content="escape", scope="project", project=ws2_key)
+            )
+    assert stat.S_IMODE(outside.stat().st_mode) == outside_before_mode
+    assert [p.name for p in outside.iterdir()] == [f"{mem_id}.json"]
+
+    # Broken symlinked memories dir is also flagged.
+    ws_broken = tmp_path / "ws_broken"
+    (ws_broken / ".on-harness").mkdir(parents=True)
+    (ws_broken / ".on-harness" / "memories").symlink_to(tmp_path / "missing_dir")
+    b_entries, b_warnings = _memory.load_entries(
+        _memory.project_memories_dir(ws_broken),
+        expected_scope=_memory.MemoryScope.PROJECT,
+        expected_project=str(ws_broken.resolve()),
+    )
+    assert b_entries == ()
+    assert any("symlink" in w for w in b_warnings)
+
+    # 3. Symlinked record file inside a normal project memories dir.
+    ws3 = tmp_path / "ws3"
+    mem_dir3 = ws3 / ".on-harness" / "memories"
+    mem_dir3.mkdir(parents=True)
+    ws3_key = str(ws3.resolve())
+    secret_payload["project"] = ws3_key
+    outside_file.write_text(json.dumps(secret_payload), encoding="utf-8")
+    (mem_dir3 / f"{mem_id}.json").symlink_to(outside_file)
+    good_id = "abcdef012345"
+    good_entry = _memory.MemoryEntry(
+        id=good_id,
+        content="valid inside workspace",
+        scope=_memory.MemoryScope.PROJECT,
+        project=ws3_key,
+        kind=_memory.MemoryKind.FACT,
+        tags=(),
+        pinned=False,
+        source=_memory.MemorySource.MANUAL,
+        source_session_id="",
+        created_at=1.0,
+        updated_at=1.0,
+    )
+    _memory.write_entry(mem_dir3, good_entry)
+    entries3, warnings3 = _memory.load_entries(
+        mem_dir3,
+        expected_scope=_memory.MemoryScope.PROJECT,
+        expected_project=ws3_key,
+    )
+    assert [e.id for e in entries3] == [good_id]
+    assert any(f"{mem_id}.json" in w and "symlink" in w for w in warnings3)
+    from dataclasses import replace
+
+    with pytest.raises(ValueError, match="symlink"):
+        _memory.write_entry(mem_dir3, replace(good_entry, id=mem_id))
+    with pytest.raises(ValueError, match="symlink"):
+        _memory.delete_entry(mem_dir3, mem_id, workspace=ws3_key)
+    assert outside_file.exists()
+
+    # 4. User dir symlink and invalid memory id rejection.
+    user_link = tmp_path / "user_memories_link"
+    user_link.symlink_to(outside)
+    u_entries, u_warnings = _memory.load_entries(user_link)
+    assert u_entries == ()
+    assert any("symlink" in w for w in u_warnings)
+    with pytest.raises(ValueError, match="invalid memory id"):
+        _memory.delete_entry(mem_dir3, "../outside")
+
+
 @pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
 def test_skill_frontmatter_uses_only_markdown_line_breaks(newline: str) -> None:
     body = "a\u2028b\u2029c\x85d\ve\ff\x1cg\x1dh\x1ei"
@@ -126,6 +276,34 @@ def test_skill_frontmatter_keeps_quoted_nulls_and_other_scalars_as_text() -> Non
     text = "---\nname: on\ndescription: 'null'\nversion: 001\n---\nbody"
     fields, _, _ = split_frontmatter(text)
     assert fields == {"name": "on", "description": "null", "version": "001"}
+
+
+@pytest.mark.parametrize("blocked_name", ["alpha", "zulu"])
+def test_skill_discovery_skips_unresolvable_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    blocked_name: str,
+) -> None:
+    # The blocked entry sorts either before or after the readable skill.
+    for name in (blocked_name, "demo"):
+        directory = tmp_path / name
+        directory.mkdir()
+        (directory / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: test\n---\nbody", encoding="utf-8"
+        )
+
+    blocked = tmp_path.resolve() / blocked_name / "SKILL.md"
+    resolve = Path.resolve
+
+    def resolve_path(path: Path, strict: bool = False) -> Path:
+        if path == blocked:
+            raise PermissionError("access denied")
+        return resolve(path, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", resolve_path)
+    assert [skill.name for skill in entries(directory=tmp_path)] == ["demo"]
+    assert str(blocked) in caplog.text
 
 
 async def test_skills_project_override_and_custom_data_dir(tmp_path: Path) -> None:

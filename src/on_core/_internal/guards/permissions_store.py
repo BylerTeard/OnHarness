@@ -79,10 +79,29 @@ def _parse_permissions_file(
             warnings.append("permissions.json: section 'shell' must be an object")
         return (), False
 
-    return (
-        compile_shell_rules(section, warnings=warnings, raw_patterns=raw_patterns),
-        True,
-    )
+    allowed_keys = {action.value for action in CONFIG_ACTIONS}
+    unknown_keys = sorted(str(key) for key in section if key not in allowed_keys)
+    if unknown_keys:
+        if warnings is not None:
+            warnings.append(
+                f"permissions.json: unknown key(s) in 'shell': {', '.join(unknown_keys)}"
+            )
+        return (), False
+
+    for action in CONFIG_ACTIONS:
+        entries = section.get(action.value)
+        if entries is not None and not isinstance(entries, (list, tuple)):
+            if warnings is not None:
+                warnings.append(f"permissions.json: 'shell.{action.value}' must be a list")
+            return (), False
+
+    local_warnings: list[str] = []
+    rules = compile_shell_rules(section, warnings=local_warnings, raw_patterns=raw_patterns)
+    if warnings is not None:
+        warnings.extend(local_warnings)
+    if not rules and local_warnings:
+        return (), False
+    return rules, True
 
 
 def _normalize_shell_rules_mapping(

@@ -17,6 +17,7 @@ from .._base import Tool, ToolMode, absolute_path
 from ._lines import BinaryFile, ScanCancelled, iter_file_lines
 
 GREP_DEFAULT_LIMIT = 100  # default max matching lines returned by grep
+GREP_MAX_LIMIT = 10_000  # hard cap on matching lines returned by grep
 GREP_MAX_LINE_CHARS = 300  # truncate long grep previews
 # Search budget per line. Lines longer than this are matched only up to the
 # cap and the file is reported as "partially searched": silently missing the
@@ -26,6 +27,9 @@ GREP_MAX_LINE_CHARS = 300  # truncate long grep previews
 GREP_MAX_SEARCH_LINE_CHARS = 1_048_576
 # Paths listed in a skip/partial note before it summarizes with "…".
 _NOTE_PATH_LIMIT = 5
+# Bounds on grep `include` brace expansion so short inputs cannot blow memory.
+_MAX_EXPANDED_INCLUDE_PATTERNS = 256
+_MAX_EXPANDED_INCLUDE_CHARS = 16 * 1024
 
 
 def _open_regular_read(target: Path) -> BinaryIO | None:
@@ -81,19 +85,39 @@ def _note_paths(paths: list[str]) -> str:
 
 
 def _expand_braces(pattern: str) -> list[str]:
-    """Expand simple brace patterns such as `*.{ts,tsx}`."""
+    """Expand simple brace patterns such as `*.{ts,tsx}` within hard bounds."""
+    if len(pattern) > _MAX_EXPANDED_INCLUDE_CHARS:
+        raise ValueError(
+            f"include pattern is too long (max {_MAX_EXPANDED_INCLUDE_CHARS} chars)"
+        )
     patterns = [pattern]
     for _ in range(10):
         expanded: list[str] = []
+        total_chars = 0
         changed = False
         for current in patterns:
             match = re.search(r"\{([^{}]+)\}", current)
             if match is None:
                 expanded.append(current)
+                total_chars += len(current)
                 continue
             changed = True
+            prefix = current[: match.start()]
+            suffix = current[match.end() :]
             for part in match.group(1).split(","):
-                expanded.append(current[: match.start()] + part + current[match.end() :])
+                item = prefix + part + suffix
+                if len(expanded) >= _MAX_EXPANDED_INCLUDE_PATTERNS:
+                    raise ValueError(
+                        "include pattern expands to too many patterns "
+                        f"(max {_MAX_EXPANDED_INCLUDE_PATTERNS})"
+                    )
+                if total_chars + len(item) > _MAX_EXPANDED_INCLUDE_CHARS:
+                    raise ValueError(
+                        "include pattern expands beyond size limit "
+                        f"(max {_MAX_EXPANDED_INCLUDE_CHARS} chars)"
+                    )
+                expanded.append(item)
+                total_chars += len(item)
         patterns = expanded
         if not changed:
             break
@@ -132,6 +156,7 @@ def grep_files(
         raise ValueError("limit must be an integer")
     if limit < 1:
         raise ValueError("limit must be >= 1")
+    limit = min(limit, GREP_MAX_LIMIT)
 
     flags = 0 if caseSensitive else re.IGNORECASE
     try:
@@ -321,7 +346,8 @@ GREP_TOOL = Tool(
             "limit": {
                 "type": "integer",
                 "minimum": 1,
-                "description": f"Max matches (default {GREP_DEFAULT_LIMIT}).",
+                "maximum": GREP_MAX_LIMIT,
+                "description": f"Max matches (default {GREP_DEFAULT_LIMIT}, max {GREP_MAX_LIMIT}).",
             },
         },
         "required": ["pattern", "path"],
