@@ -37,6 +37,16 @@ class BinaryFile(Exception):
     """
 
 
+def iter_checked_chunks(handle: BinaryIO, scan_cancel: threading.Event | None) -> Iterator[bytes]:
+    """Check each chunk for cancellation and binary content before yielding it."""
+    while chunk := handle.read(_READ_CHUNK):
+        if scan_cancel is not None and scan_cancel.is_set():
+            raise ScanCancelled
+        if b"\x00" in chunk:
+            raise BinaryFile
+        yield chunk
+
+
 def iter_file_lines(
     handle: BinaryIO,
     scan_cancel: threading.Event | None = None,
@@ -95,14 +105,7 @@ def iter_file_lines(
         line.append(text)
         line_chars += len(text)
 
-    while True:
-        chunk = handle.read(_READ_CHUNK)
-        if not chunk:
-            break
-        if scan_cancel is not None and scan_cancel.is_set():
-            raise ScanCancelled
-        if b"\x00" in chunk:
-            raise BinaryFile
+    for chunk in iter_checked_chunks(handle, scan_cancel):
         text = pending_cr + decoder.decode(chunk)
         pending_cr = ""
         if text.endswith("\r"):

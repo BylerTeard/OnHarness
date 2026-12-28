@@ -14,7 +14,7 @@ from typing import BinaryIO
 
 from ....state.types import ToolCapability
 from .._base import Tool, ToolMode, absolute_path
-from ._lines import BinaryFile, ScanCancelled, iter_file_lines
+from ._lines import BinaryFile, ScanCancelled, iter_checked_chunks, iter_file_lines
 
 GREP_DEFAULT_LIMIT = 100  # default max matching lines returned by grep
 GREP_MAX_LIMIT = 10_000  # hard cap on matching lines returned by grep
@@ -221,6 +221,10 @@ def grep_files(
                         shown = shown[:GREP_MAX_LINE_CHARS] + "…"
                     file_matches.append((lineno, shown))
                     if len(matches) + len(file_matches) >= limit:
+                        # The current chunk was already checked for NUL. Check
+                        # the unread bytes without decoding or matching more lines.
+                        for _ in iter_checked_chunks(handle, scan_cancel):
+                            pass
                         truncated = True
                         break
         except BinaryFile:
