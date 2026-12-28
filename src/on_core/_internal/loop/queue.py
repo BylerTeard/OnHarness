@@ -178,13 +178,6 @@ class TurnQueue:
         batch_entries: tuple[QueuedInput, ...],
         command_batch: bool,
     ) -> Callable[[], None] | None:
-        # Consume queue entries at the exact moment the turn starts; if Stop
-        # cancels before this task runs, the batch remains pending.
-        for expected in batch_entries:
-            if self._pending and self._pending[0] is expected:
-                self._pending.popleft()
-            else:
-                break
         return await self._execute_batch(batch_entries, command_batch)
 
     def _finish_idle_if_drained(self) -> bool:
@@ -263,6 +256,14 @@ class TurnQueue:
                         contiguous.append(pending_item)
                     batch_entries = tuple(contiguous)
                     command_batch = False
+
+                # Consume the batch before creating the task so cancelling
+                # turn_task before _run_batch starts never leaves it pending.
+                for expected in batch_entries:
+                    if self._pending and self._pending[0] is expected:
+                        self._pending.popleft()
+                    else:
+                        break
 
                 # Each batch runs in its own task so Stop can cancel only that
                 # turn while the runner loop (and pending queue) survives.

@@ -144,6 +144,42 @@ async def test_turn_queue_cancelling_local_command_resolves_future() -> None:
     assert executed_batches == []
 
 
+async def test_turn_queue_stop_before_run_batch_does_not_rerun_batch() -> None:
+    """Issue #67: cancelling turn_task before _run_batch starts drops that batch only."""
+    executed_batches: list[tuple[tuple[str, ...], bool]] = []
+
+    async def execute_batch(batch, is_cmd: bool) -> None:
+        executed_batches.append((tuple(x.text for x in batch), is_cmd))
+        for item in batch:
+            item.completion.set_result("ok")
+
+    queue = TurnQueue(
+        execute_batch=execute_batch,
+        is_closed=lambda: False,
+        is_busy=lambda: False,
+        local_command=lambda: None,
+        notice=lambda _text: None,
+    )
+
+    # Single batch cancelled before _run_batch executes must not run afterwards.
+    fut = queue.enqueue("hello")
+    await asyncio.sleep(0)
+    queue.stop_current_turn()
+    await queue.wait_until_idle()
+    assert fut.cancelled()
+    assert executed_batches == []
+
+    # Later queued entries stay pending and still execute normally.
+    fut1 = queue.enqueue("hello")
+    fut2 = queue.enqueue("/next")
+    await asyncio.sleep(0)
+    queue.stop_current_turn()
+    await queue.wait_until_idle()
+    assert fut1.cancelled()
+    assert fut2.result() == "ok"
+    assert executed_batches == [(("/next",), True)]
+
+
 async def test_closed_session_becomes_inert_tombstone(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     ws.mkdir()
