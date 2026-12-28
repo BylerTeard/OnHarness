@@ -75,7 +75,7 @@ def _resolve_tool_mode(tool: Tool | None, call: ToolCall) -> ToolMode:
         return default
     try:
         parsed: object = json.loads(raw_args)
-    except ValueError:
+    except (ValueError, RecursionError):
         return default
     if not isinstance(parsed, dict):
         return default
@@ -229,7 +229,9 @@ async def process_one_tool_call(
         if not isinstance(parsed, dict):
             raise ValueError("Arguments must be a JSON object")
         tool_args: dict[str, object] = parsed
-    except ValueError as exc:
+        # Arguments that parse can still be nested too deeply to copy.
+        event_args = copy.deepcopy(tool_args)
+    except (ValueError, RecursionError) as exc:
         result = f"Error: failed to parse tool arguments: {exc}"
         emit_result(result)
         return tool_call_id, result
@@ -244,59 +246,62 @@ async def process_one_tool_call(
         bridge.emit(
             ToolCallSessionEvent(
                 name=name,
-                args=copy.deepcopy(tool_args),
+                args=event_args,
                 tool_call_id=tool_call_id,
                 correlation_id=correlation_id,
             )
         )
-        tool = tools.get(name)
-        error = validate_tool_args(
-            tool,
-            name,
-            tool_args,
-            session.workspace,
-        )
-
-        # Hook: pre_tool_use; runs only for a known tool with valid arguments.
-        if error is None:
-            veto = await hooks.emit(
-                PreToolUseHookEvent(
-                    session.session_id,
-                    name,
-                    copy.deepcopy(tool_args),
-                    tool_call_id,
-                    parent_session_id=session.parent_id,
-                )
-            )
-            if veto:
-                veto_text = str(veto)
-                error = (
-                    veto_text
-                    if veto_text.startswith("Error:")
-                    else f"Error: {veto_text}"
-                )
-
-        if error is None:
-            error = await authorize_tool_call(
+        try:
+            tool = tools.get(name)
+            error = validate_tool_args(
                 tool,
                 name,
                 tool_args,
-                session=session,
-                bridge=bridge,
-                approval_mode=approval_mode,
+                session.workspace,
             )
-        if error is None:
-            result = await call_tool_function(
-                tools,
-                name,
-                tool_args,
-                view=session.tool_view() if tool is not None and tool.needs_view else None,
-                call_id=tool_call_id,
-                outputs_dir=session.outputs_dir,
-            )
-            executed = True
-        else:
-            result = error
+
+            # Hook: pre_tool_use; runs only for a known tool with valid arguments.
+            if error is None:
+                veto = await hooks.emit(
+                    PreToolUseHookEvent(
+                        session.session_id,
+                        name,
+                        copy.deepcopy(tool_args),
+                        tool_call_id,
+                        parent_session_id=session.parent_id,
+                    )
+                )
+                if veto:
+                    veto_text = str(veto)
+                    error = (
+                        veto_text
+                        if veto_text.startswith("Error:")
+                        else f"Error: {veto_text}"
+                    )
+
+            if error is None:
+                error = await authorize_tool_call(
+                    tool,
+                    name,
+                    tool_args,
+                    session=session,
+                    bridge=bridge,
+                    approval_mode=approval_mode,
+                )
+            if error is None:
+                executed = True
+                result = await call_tool_function(
+                    tools,
+                    name,
+                    tool_args,
+                    view=session.tool_view() if tool is not None and tool.needs_view else None,
+                    call_id=tool_call_id,
+                    outputs_dir=session.outputs_dir,
+                )
+            else:
+                result = error
+        except Exception as exc:  # noqa: BLE001 - post_tool_use reports the failure
+            result = f"Error: {type(exc).__name__}: {exc}"
 
         # Hook: post_tool_use.
         await hooks.emit(
