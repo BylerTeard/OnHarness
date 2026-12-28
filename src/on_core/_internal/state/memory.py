@@ -147,6 +147,51 @@ def project_memories_dir(workspace: str | Path) -> Path:
     return Path(normalize_project(workspace)) / PROJECT_MEMORIES_PATH
 
 
+def _check_safe_memory_dir(
+    directory: Path,
+    *,
+    workspace: str | Path | None = None,
+) -> None:
+    """Reject symlinked memory directories and project dirs escaping workspace."""
+    if workspace is not None:
+        root = Path(normalize_project(workspace))
+        current = root
+        for part in PROJECT_MEMORIES_PATH.parts:
+            current = current / part
+            if current.is_symlink():
+                raise ValueError(
+                    f"project memory directory must not contain symlinks: {current}"
+                )
+        try:
+            resolved_root = root.resolve()
+            resolved_dir = directory.resolve()
+        except OSError as exc:
+            raise ValueError(f"could not resolve project memory directory: {exc}") from exc
+        if not resolved_dir.is_relative_to(resolved_root):
+            raise ValueError(f"project memory directory escapes workspace: {directory}")
+    elif directory.is_symlink():
+        raise ValueError(f"memory directory must not be a symlink: {directory}")
+
+
+def _check_safe_memory_file(
+    directory: Path,
+    file_path: Path,
+    *,
+    workspace: str | Path | None = None,
+) -> None:
+    """Reject symlinked memory dirs/files and paths escaping their directory."""
+    _check_safe_memory_dir(directory, workspace=workspace)
+    if file_path.is_symlink():
+        raise ValueError(f"memory file must not be a symlink: {file_path}")
+    try:
+        resolved_dir = directory.resolve()
+        resolved_file = file_path.resolve()
+    except OSError as exc:
+        raise ValueError(f"could not resolve memory file: {exc}") from exc
+    if not resolved_file.is_relative_to(resolved_dir):
+        raise ValueError(f"memory file escapes directory: {file_path}")
+
+
 def resolve_memory_dir(
     user_dir: Path,
     scope: MemoryScope,
@@ -517,18 +562,35 @@ def load_entries(
     expected_project: str | None = None,
 ) -> tuple[tuple[MemoryEntry, ...], tuple[str, ...]]:
     """Read all valid record files in one directory; return ``(entries, warnings)``."""
+    try:
+        _check_safe_memory_dir(directory, workspace=expected_project)
+    except ValueError as exc:
+        return (), (f"memories: {exc}; skipped",)
     if not directory.exists():
         return (), ()
     try:
-        paths = sorted(
-            path for path in directory.iterdir() if path.is_file() and path.suffix == ".json"
-        )
+        resolved_dir = directory.resolve()
+        raw_paths = sorted(directory.iterdir())
     except OSError as exc:
         return (), (f"memories: could not read directory: {exc}",)
 
     entries: list[MemoryEntry] = []
     warnings: list[str] = []
-    for path in paths:
+    for path in raw_paths:
+        if path.suffix != ".json":
+            continue
+        if path.is_symlink():
+            warnings.append(f"memories/{path.name}: symlink skipped")
+            continue
+        if not path.is_file():
+            continue
+        try:
+            if not path.resolve().is_relative_to(resolved_dir):
+                warnings.append(f"memories/{path.name}: escapes memory directory; skipped")
+                continue
+        except OSError as exc:
+            warnings.append(f"memories/{path.name}: unreadable ({exc}); skipped")
+            continue
         raw = _persistence.read_json_object(path)
         if raw is None:
             warnings.append(f"memories/{path.name}: unreadable or invalid JSON; skipped")
@@ -552,16 +614,30 @@ def load_entries(
 
 def write_entry(directory: Path, entry: MemoryEntry) -> None:
     """Atomically write one validated record."""
+    if not is_valid_memory_id(entry.id):
+        raise ValueError(f"invalid memory id: {entry.id!r}")
+    workspace = entry.project if entry.scope is MemoryScope.PROJECT else None
+    target = directory / f"{entry.id}.json"
+    _check_safe_memory_file(directory, target, workspace=workspace)
     _persistence.write_json(
-        directory / f"{entry.id}.json",
+        target,
         encode_record(entry),
         mode="replace",
     )
 
 
-def delete_entry(directory: Path, memory_id: str) -> None:
+def delete_entry(
+    directory: Path,
+    memory_id: str,
+    *,
+    workspace: str | Path | None = None,
+) -> None:
     """Remove one record file; a missing file is already deleted."""
-    (directory / f"{memory_id}.json").unlink(missing_ok=True)
+    if not is_valid_memory_id(memory_id):
+        raise ValueError(f"invalid memory id: {memory_id!r}")
+    target = directory / f"{memory_id}.json"
+    _check_safe_memory_file(directory, target, workspace=workspace)
+    target.unlink(missing_ok=True)
 
 
 _MANUAL_CREATE_FIELDS = frozenset({"content", "scope", "project", "kind", "tags", "pinned"})
@@ -890,7 +966,8 @@ def _delete(
     access_project: str | None,
 ) -> MemoryEntry:
     existing = _require_visible(entries_map, memory_id, access_project)
-    delete_entry(directory, existing.id)
+    workspace = existing.project if existing.scope is MemoryScope.PROJECT else None
+    delete_entry(directory, existing.id, workspace=workspace)
     del entries_map[existing.id]
     return existing
 
