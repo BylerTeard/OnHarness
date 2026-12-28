@@ -744,3 +744,58 @@ def test_exec_tool_is_fail_closed_in_plan_and_build(tmp_path: Path) -> None:
         ).result
         is ToolPermission.ALLOW
     )
+
+
+def test_invalid_permissions_schema_falls_back_to_defaults(tmp_path: Path) -> None:
+    import json
+
+    from on_core._internal.guards import permissions_store as _store
+
+    defaults = default_shell_rules()
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    # 1-3: non-list value, unknown key, and all-invalid entries fail safe to defaults.
+    for idx, (payload, expected_warning) in enumerate(
+        [
+            ({"shell": {"deny": "rm -rf /"}}, "must be a list"),
+            ({"shell": {"deni": ["rm -rf /"]}}, "unknown key"),
+            ({"shell": {"deny": ["*"]}}, "ignored empty rule"),
+        ]
+    ):
+        cfg = tmp_path / f"bad_{idx}.json"
+        cfg.write_text(json.dumps(payload), encoding="utf-8")
+        warnings: list[str] = []
+        rules, loaded_ok = _store._parse_permissions_file(cfg, warnings)
+        assert loaded_ok is False
+        assert rules == ()
+        assert any(expected_warning in w for w in warnings), warnings
+        active = _store.active_shell_rules(cfg)
+        assert active == defaults
+        dec = decide_permission(
+            SHELL_TOOL,
+            {"command": "rm -rf /"},
+            workspace=ws,
+            mode=ApprovalMode.BUILD,
+            shell_rules=active,
+        )
+        assert dec.result is ToolPermission.DENY
+
+    # 4: explicit empty lists with no warnings remain respected.
+    empty_cfg = tmp_path / "empty.json"
+    empty_cfg.write_text(json.dumps({"shell": {"deny": [], "confirm": []}}), encoding="utf-8")
+    warnings = []
+    rules, loaded_ok = _store._parse_permissions_file(empty_cfg, warnings)
+    assert loaded_ok is True
+    assert rules == ()
+    assert warnings == []
+    assert _store.active_shell_rules(empty_cfg) == ()
+
+    # 5: mixed valid + invalid entries keep valid rules and still emit warnings.
+    mixed_cfg = tmp_path / "mixed.json"
+    mixed_cfg.write_text(json.dumps({"shell": {"deny": ["rm -rf /", "*"]}}), encoding="utf-8")
+    warnings = []
+    rules, loaded_ok = _store._parse_permissions_file(mixed_cfg, warnings)
+    assert loaded_ok is True
+    assert len(rules) == 1
+    assert any("ignored empty rule" in w for w in warnings), warnings
