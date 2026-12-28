@@ -247,3 +247,29 @@ async def test_close_during_session_start_hook_keeps_session_closed(
         assert SessionStopHookEvent not in emitted_types
         with pytest.raises(RuntimeError, match="closed"):
             session.submit("hello")
+
+
+def test_write_json_handles_unpaired_surrogates_and_preserves_error_types(
+    tmp_path: Path,
+) -> None:
+    # Normal Unicode stays readable UTF-8.
+    normal = tmp_path / "normal.json"
+    _persistence.write_json(normal, {"msg": "你好"})
+    assert '"你好"' in normal.read_text(encoding="utf-8")
+
+    # Unpaired surrogates fall back to JSON \uXXXX escapes and round-trip losslessly.
+    surrogate = tmp_path / "surrogate.json"
+    payload = {"msg": "bad \ud800 and \udcff name", "key_\ud801": "ok"}
+    _persistence.write_json(surrogate, payload)
+    assert _persistence.read_json_object(surrogate) == payload
+
+    # Serialization failures keep their original TypeError/ValueError classes.
+    bad_type = tmp_path / "bad_type.json"
+    with pytest.raises(TypeError, match="could not serialize bad_type.json"):
+        _persistence.write_json(bad_type, {"bad": {1, 2}})
+
+    cycle: dict[str, object] = {}
+    cycle["self"] = cycle
+    bad_value = tmp_path / "bad_value.json"
+    with pytest.raises(ValueError, match="could not serialize bad_value.json"):
+        _persistence.write_json(bad_value, cycle)
