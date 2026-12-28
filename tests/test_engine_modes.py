@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import pytest
@@ -45,6 +46,117 @@ async def test_engine_lifecycle_is_idempotent_and_terminal(
         await engine.start()
     with pytest.raises(RuntimeError, match="terminated"):
         engine.connections()
+
+
+async def test_shutdown_during_start_cannot_be_overwritten_by_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #26 Scenario A: shutdown during MCP startup stays terminated."""
+    from on_core._internal.primitives import sandbox as _sandbox
+
+    monkeypatch.setattr(
+        _sandbox,
+        "sandbox_status",
+        lambda: _sandbox.SandboxStatus(enabled=True, backend="seatbelt"),
+    )
+    engine = Engine()
+    mcp_entered = asyncio.Event()
+    release_mcp = asyncio.Event()
+    mcp_closed = 0
+
+    async def slow_mcp_start() -> tuple[str, ...]:
+        mcp_entered.set()
+        await release_mcp.wait()
+        return ()
+
+    async def record_mcp_close() -> None:
+        nonlocal mcp_closed
+        mcp_closed += 1
+
+    monkeypatch.setattr(engine._mcp, "start", slow_mcp_start)
+    monkeypatch.setattr(engine._mcp, "close", record_mcp_close)
+
+    start_task = asyncio.create_task(engine.start())
+    await mcp_entered.wait()
+
+    shutdown_task = asyncio.create_task(engine.shutdown())
+    await asyncio.sleep(0)
+    assert engine.status().state == "terminated"
+
+    release_mcp.set()
+    with pytest.raises(RuntimeError, match="terminated"):
+        await start_task
+    await shutdown_task
+
+    assert engine.status().state == "terminated"
+    assert mcp_closed >= 2
+    assert engine._shutdown_complete is True
+
+
+async def test_cancelled_shutdown_completes_cleanup_on_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #26 Scenario B: retrying shutdown after cancel finishes cleanup."""
+    from on_core._internal.primitives import sandbox as _sandbox
+
+    monkeypatch.setattr(
+        _sandbox,
+        "sandbox_status",
+        lambda: _sandbox.SandboxStatus(enabled=True, backend="seatbelt"),
+    )
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    engine = Engine()
+    await engine.start()
+    s1 = engine.create_session(ws)
+    s2 = engine.create_session(ws)
+    await s1.start()
+    await s2.start()
+
+    close_entered = asyncio.Event()
+    release_close = asyncio.Event()
+    orig_s1_close = s1.close
+    mcp_closed = 0
+
+    async def blocking_s1_close() -> None:
+        close_entered.set()
+        await release_close.wait()
+        await orig_s1_close()
+
+    async def record_mcp_close() -> None:
+        nonlocal mcp_closed
+        mcp_closed += 1
+
+    monkeypatch.setattr(s1, "close", blocking_s1_close)
+    monkeypatch.setattr(engine._mcp, "close", record_mcp_close)
+
+    first = asyncio.create_task(engine.shutdown())
+    await close_entered.wait()
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+
+    # Engine is terminated immediately, but cleanup is not complete yet.
+    assert engine.status().state == "terminated"
+    assert engine._shutdown_complete is False
+    assert s2.status().state == "started"
+    assert mcp_closed == 0
+
+    # Retrying shutdown finishes closing remaining session, MCP, and listeners.
+    release_close.set()
+    await engine.shutdown()
+    assert engine._shutdown_complete is True
+    assert not engine._sessions
+    assert s1.status().state == "closed"
+    assert s2.status().state == "closed"
+    assert mcp_closed == 1
+    assert engine._change_listeners == []
+
+    # Subsequent shutdown is a no-op.
+    await engine.shutdown()
+    assert mcp_closed == 1
 
 
 async def test_local_mode_persists_settings_and_session_data(tmp_path: Path) -> None:
