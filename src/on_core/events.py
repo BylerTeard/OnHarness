@@ -5,6 +5,8 @@ All events are frozen dataclasses and follow one naming scheme:
 * Session events delivered to ``Session.start(on_event=...)`` are named
   ``<Name>SessionEvent`` (e.g. ``TextDeltaSessionEvent``); the union is
   ``SessionEvent``.
+* Tool calls and results share a per-dispatch ``correlation_id``. The provider's
+  ``tool_call_id`` is preserved even when missing or repeated.
 * Hook payloads delivered to handlers registered with ``Engine.add_hook(...)``
   are named ``<HookName>HookEvent`` (e.g. ``PreToolUseHookEvent``); the union
   is ``HookEvent``.
@@ -62,6 +64,7 @@ class ToolCallSessionEvent:
     name: str
     args: dict[str, object]
     tool_call_id: str | None
+    correlation_id: str | None = None
     EVENT_NAME: ClassVar[str] = "tool_call"
 
 
@@ -77,6 +80,7 @@ class ToolResultSessionEvent:
     name: str
     result: str
     tool_call_id: str | None
+    correlation_id: str | None = None
     EVENT_NAME: ClassVar[str] = "tool_result"
 
 

@@ -38,6 +38,7 @@ class ToolCall:
     name: str
     args: dict[str, object]
     output: str | None = None  # None = still running
+    correlation_id: str | None = None  # Only needed while running; id stays the provider ID.
 
 
 @dataclass
@@ -163,7 +164,13 @@ def _fold(items: list[Item], start: int) -> tuple[list[Item], int | None]:
     return items, loop_i
 
 
-def add_tool(t: Transcript, name: str, args: dict[str, object], call_id: str) -> Transcript:
+def add_tool(
+    t: Transcript,
+    name: str,
+    args: dict[str, object],
+    call_id: str,
+    correlation_id: str | None = None,
+) -> Transcript:
     items = list(t.items)
     next_id = t.next_id
     items, loop_i = _fold(items, _turn_start(items))
@@ -173,7 +180,7 @@ def add_tool(t: Transcript, name: str, args: dict[str, object], call_id: str) ->
         loop_i = len(items) - 1
     loop = items[loop_i]
     assert isinstance(loop, AssistantItem)  # loop blocks are assistant items
-    call = ToolCall(call_id, name, args)
+    call = ToolCall(call_id, name, args, correlation_id=correlation_id)
     body = list(loop.body)
     last = body[-1] if body else None
     # A content tool is always its own group, and a run never continues past
@@ -195,6 +202,7 @@ def set_tool_result(
     call_id: str,
     name: str,
     output: str,
+    correlation_id: str | None = None,
 ) -> Transcript:
     items = list(t.items)
     for i in range(len(items) - 1, _turn_start(items) - 1, -1):
@@ -205,13 +213,14 @@ def set_tool_result(
             if not isinstance(group, ToolGroup):
                 continue
             for ci, call in enumerate(group.calls):
-                if call.output is not None or call.id != call_id:
+                if call.output is not None or call.correlation_id != correlation_id:
                     continue
-                # Without an ID, take the first pending call for this tool.
-                if not call_id and call.name != name:
-                    continue
+                # Older events match by provider ID, or by tool name if the ID is missing.
+                if not correlation_id:
+                    if call.id != call_id or (not call_id and call.name != name):
+                        continue
                 calls = list(group.calls)
-                calls[ci] = replace(call, output=output.rstrip())
+                calls[ci] = replace(call, output=output.rstrip(), correlation_id=None)
                 body = list(item.body)
                 body[gi] = replace(group, calls=calls)
                 items[i] = replace(item, body=body)

@@ -758,11 +758,11 @@ class DesktopHost:
             case events.ThinkingDeltaSessionEvent(text=text):
                 self._text(entry, "thinking", text)
             case events.ToolCallSessionEvent(name=name, args=args, tool_call_id=call_id):
-                self._on_tool(entry, name, args, call_id)
+                self._on_tool(entry, name, args, call_id, event.correlation_id)
             case events.ToolStreamSessionEvent(name=name, arguments=arguments):
                 self._on_tool_stream(entry, name, arguments)
             case events.ToolResultSessionEvent(name=name, result=result, tool_call_id=call_id):
-                self._on_tool_result(entry, name, result, call_id)
+                self._on_tool_result(entry, name, result, call_id, event.correlation_id)
             case events.NoticeSessionEvent(text=text):
                 self._event(entry, add_note, text)
             case events.UsageUpdatedSessionEvent(usage=usage):
@@ -829,8 +829,9 @@ class DesktopHost:
         name: str,
         args: dict[str, object],
         tool_call_id: str | None,
+        correlation_id: str | None,
     ) -> None:
-        self._event(entry, add_tool, name, args, tool_call_id or "")
+        self._event(entry, add_tool, name, args, tool_call_id or "", correlation_id)
         if entry.activity_started is not None:
             # Any prior prose was a preamble before a tool call; resume ticking.
             entry.work_finished_seconds = None
@@ -838,11 +839,12 @@ class DesktopHost:
             entry.activity_stream_tool = ""
             entry.activity_stream_path = ""
             entry.activity_stream_chars = 0
+            key = correlation_id or tool_call_id or name
             if name == "subagent":
                 entry.activity_agent_calls += 1
-                entry.activity_agents.add(tool_call_id or name)
+                entry.activity_agents.add(key)
             else:
-                entry.activity_running_tools[tool_call_id or name] = (
+                entry.activity_running_tools[key] = (
                     name,
                     tool_target(name, args),
                 )
@@ -858,6 +860,7 @@ class DesktopHost:
         name: str,
         output: str,
         tool_call_id: str | None,
+        correlation_id: str | None,
     ) -> None:
         self._event(
             entry,
@@ -865,16 +868,18 @@ class DesktopHost:
             tool_call_id or "",
             name,
             output,
+            correlation_id,
         )
         # A call that failed argument parsing never reached _on_tool, so clear
         # any streaming state here too.
         entry.activity_stream_tool = ""
         entry.activity_stream_path = ""
         entry.activity_stream_chars = 0
+        key = correlation_id or tool_call_id or name
         if name == "subagent":
-            entry.activity_agents.discard(tool_call_id or name)
+            entry.activity_agents.discard(key)
         else:
-            entry.activity_running_tools.pop(tool_call_id or name, None)
+            entry.activity_running_tools.pop(key, None)
         remaining = len(entry.activity_agents)
         self._update_activity(
             entry,
