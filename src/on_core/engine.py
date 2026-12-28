@@ -1012,7 +1012,9 @@ class Engine:
                 rule strings.
 
         Raises:
-            ValueError: If a rule or the mapping shape is invalid.
+            ValueError: If a rule or the mapping shape is invalid, or if the
+                existing ``permissions.json`` cannot be parsed. The file is
+                left as it was.
             RuntimeError: If the engine is terminated.
 
         Returns:

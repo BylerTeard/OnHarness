@@ -163,9 +163,12 @@ class DataPaths:
 
 
 def read_json_object(path: Path) -> Mapping[str, object] | None:
-    """Return a JSON object at ``path``, or None when unreadable/invalid."""
+    """Return a JSON object at ``path``, or None when unreadable/invalid.
+
+    A leading UTF-8 BOM, which some Windows editors add, is ignored.
+    """
     try:
-        data: object = json.loads(path.read_text(encoding="utf-8"))
+        data: object = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeError, ValueError):
         return None
     return data if isinstance(data, Mapping) else None
