@@ -1750,6 +1750,9 @@ class DesktopHost:
         if self._closing:
             return
         self._page = "settings"
+        if self._suggestions is not None:
+            self._suggestions = None
+            self._render_dropdown()
         self._settings_panel = panel
         self._invalidate_memory_cache()
         self._refresh()
@@ -1780,6 +1783,8 @@ class DesktopHost:
         the seed), so IME composition is never disturbed. Suggestions render as
         a separate list, not by patching the field.
         """
+        if self._page != "chat":
+            return
         self._composer_text = text
         self._suggestions = self._compute_suggestions(text)
         self._highlight = 0
@@ -1871,7 +1876,7 @@ class DesktopHost:
             if 0 <= index < len(ids):
                 self.switch_session(ids[index])
             return
-        if self._suggestions is None or not self._suggestions.items:
+        if self._page != "chat" or self._suggestions is None or not self._suggestions.items:
             return
         key = e.key.lower().replace(" ", "")
         count = len(self._suggestions.items)
