@@ -68,36 +68,52 @@ async def test_session_persistence_order_restore_dedup_and_fallback(tmp_path: Pa
         engine.save_session(s2, metadata={"title": "Second"})
         id1, id2 = s1.session_id, s2.session_id
 
+        # Set deterministic created_at values so s2 sorts before s1
+        # (most recently created first), even after s1 is updated later.
+        sessions_root = _persistence.sessions_dir()
+        for sid, ts in ((id1, 1_000.0), (id2, 2_000.0)):
+            rec_path = _store.record_path(sessions_root, sid)
+            rec = json.loads(rec_path.read_text(encoding="utf-8"))
+            rec["created_at"] = ts
+            rec_path.write_text(json.dumps(rec), encoding="utf-8")
+        engine.save_session(s1, metadata={"title": "First (updated)"})
+        s1_saved = json.loads(_store.record_path(sessions_root, id1).read_text(encoding="utf-8"))
+        assert s1_saved["created_at"] == 1_000.0
+
         # Restoring while live reuses the existing handles instead of duplicating.
         result = engine.restore_sessions()
         assert isinstance(result, views.RestoreSessionsOutput)
         assert result.warnings == ()
-        assert [item.session for item in result.sessions] == [s1, s2]
+        assert [item.session for item in result.sessions] == [s2, s1]
 
-    # Inject a corrupt record into the index; restore must skip it with a warning.
-    sessions_root = _persistence.sessions_dir()
+    # Inject a corrupt record and a legacy/newer-version index.json; restore
+    # skips the bad record with a warning and leaves index.json untouched.
     bad_id = "f" * 32
     bad_path = _store.record_path(sessions_root, bad_id)
     bad_path.parent.mkdir(parents=True, exist_ok=True)
     bad_path.write_text("{not valid json", encoding="utf-8")
-    idx_path = _store.index_path(sessions_root)
-    idx_data = json.loads(idx_path.read_text(encoding="utf-8"))
-    idx_data["order"].append(bad_id)
-    idx_path.write_text(json.dumps(idx_data), encoding="utf-8")
+    idx_path = sessions_root / "index.json"
+    legacy_index = json.dumps({"version": 999, "order": ["future"]})
+    idx_path.write_text(legacy_index, encoding="utf-8")
 
     # Remove ws_b so fallback_workspace is exercised.
     ws_b.rmdir()
 
     async with Engine() as reopened:
         result = reopened.restore_sessions(fallback_workspace=fallback)
-        assert [item.session.session_id for item in result.sessions] == [id1, id2]
-        assert [item.metadata["title"] for item in result.sessions] == ["First", "Second"]
-        assert Path(result.sessions[1].session.snapshot().workspace) == fallback.resolve()
+        assert [item.session.session_id for item in result.sessions] == [id2, id1]
+        assert [item.metadata["title"] for item in result.sessions] == ["Second", "First (updated)"]
+        assert Path(result.sessions[0].session.snapshot().workspace) == fallback.resolve()
         assert any(bad_id in w for w in result.warnings)
 
+        # Saving and deleting never create, overwrite, or depend on index.json.
+        s3 = reopened.create_session(ws_a)
+        reopened.save_session(s3, metadata={"title": "Third"})
+        assert idx_path.read_text(encoding="utf-8") == legacy_index
+
         reopened.delete_session(id1)
-        remaining_order = json.loads(idx_path.read_text(encoding="utf-8"))["order"]
-        assert id1 not in remaining_order
+        assert not _store.record_path(sessions_root, id1).exists()
+        assert idx_path.read_text(encoding="utf-8") == legacy_index
 
 
 async def test_turn_queue_cancelling_local_command_resolves_future() -> None:
