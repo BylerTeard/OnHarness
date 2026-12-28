@@ -415,12 +415,13 @@ def search_entries(
         for entry in entries
         if entry_is_visible(entry, project) and (scope is None or entry.scope is scope)
     ]
-    cleaned = query.strip().casefold()
+    cleaned = canonical_content(query)
     if not cleaned:
         ordered = sorted(candidates, key=_prompt_sort_key)
         return tuple(ordered[:max_results])
 
-    tokens = cleaned.split()
+    # Score each token once, preserving repeated words for exact phrase matches.
+    tokens = dict.fromkeys(cleaned.split())
     scored: list[tuple[int, MemoryEntry]] = []
     for entry in candidates:
         content = entry.content.casefold()
