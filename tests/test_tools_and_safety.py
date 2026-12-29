@@ -498,6 +498,29 @@ def test_grep_and_write_do_not_block_on_fifo_or_non_regular_files(tmp_path: Path
     assert regular.read_text(encoding="utf-8") == "updated\n"
 
 
+def test_grep_discards_matches_if_the_last_byte_is_nul(tmp_path: Path) -> None:
+    target = tmp_path / "binary.dat"
+    # The match fills the limit in the first chunk, before the NUL is read.
+    target.write_bytes(b"needle\n" + b"x" * 70_000 + b"\x00")
+
+    out = grep_files("needle", str(target), limit=1)
+    assert out == "No matches found\n(Skipped 1 binary file.)"
+
+
+def test_grep_binary_matches_do_not_consume_the_limit(tmp_path: Path) -> None:
+    (tmp_path / "a.txt").write_bytes(b"needle first\n")
+    (tmp_path / "b.bin").write_bytes(b"needle binary\n" + b"x" * 70_000 + b"\x00tail")
+    (tmp_path / "c.txt").write_bytes(b"no match\n")
+    (tmp_path / "d.txt").write_bytes(b"needle second\nneedle extra\n")
+    (tmp_path / "e.bin").write_bytes(b"\x00")  # Should not be scanned after the limit.
+
+    out = grep_files("needle", str(tmp_path), limit=2)
+    assert "needle first" in out and "needle second" in out
+    assert "needle binary" not in out and "needle extra" not in out
+    assert "showing first 2 results" in out
+    assert "(Skipped 1 binary file.)" in out
+
+
 def test_grep_clamps_limit_to_max_limit(tmp_path: Path) -> None:
     limit_schema = GREP_TOOL.parameters["properties"]["limit"]
     assert limit_schema["maximum"] == GREP_MAX_LIMIT
