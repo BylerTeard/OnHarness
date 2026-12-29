@@ -1722,6 +1722,149 @@ async def test_serial_tool_errors_preserve_history_pairing_and_restore(
         await restored.sessions[0].session.close()
 
 
+@pytest.mark.parametrize(
+    ("name", "depth"),
+    [("write", 600), ("write", 100_000), ("shell", 100_000)],
+    ids=["too-deep-to-copy", "too-deep-to-parse", "too-deep-to-read-mode"],
+)
+async def test_too_deeply_nested_tool_args_are_a_parse_error(
+    tmp_path: Path, name: str, depth: int
+) -> None:
+    """Arguments too deep to parse or copy fail their own call, not the turn."""
+    note = tmp_path / "note.txt"
+    note.write_text("hello world\n", encoding="utf-8")
+    calls = [
+        ("call-deep", name, '{"path": ' + "[" * depth + "]" * depth + "}"),
+        ("call-read", "read", json.dumps({"path": str(note)})),
+    ]
+    fake = FakeLLM(
+        [
+            (
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": tool_name, "arguments": arguments},
+                        }
+                        for call_id, tool_name, arguments in calls
+                    ],
+                },
+                {"prompt_tokens": 30, "completion_tokens": 10},
+                "tool_calls",
+            ),
+            (
+                {"role": "assistant", "content": "recovered"},
+                {"prompt_tokens": 50, "completion_tokens": 5},
+                "stop",
+            ),
+        ]
+    )
+    seen: list[events.SessionEvent] = []
+
+    async with Engine() as engine:
+        engine.save_connection(views.ConnectionInput(name="c", api_key="k", default_model="m"))
+        session = engine.create_session(tmp_path)
+        session._session_orchestrator.llm_client = fake
+        await session.start(on_event=seen.append)
+        try:
+            assert await session.submit("go") == "recovered"
+        finally:
+            await session.close()
+
+    tool_msgs = [m for m in fake.requests[1] if m.get("role") == "tool"]
+    assert [m["tool_call_id"] for m in tool_msgs] == ["call-deep", "call-read"]
+    assert tool_msgs[0]["content"].startswith("Error: failed to parse tool arguments: ")
+    assert "hello world" in tool_msgs[1]["content"]
+
+    call_events = [e for e in seen if isinstance(e, events.ToolCallSessionEvent)]
+    assert [e.tool_call_id for e in call_events] == ["call-read"]
+    result_events = [e for e in seen if isinstance(e, events.ToolResultSessionEvent)]
+    assert [e.result for e in result_events] == [m["content"] for m in tool_msgs]
+
+
+@pytest.mark.parametrize("failing", ["authorize_tool_call", "call_tool_function", "post_tool_use"])
+async def test_post_tool_use_fires_when_a_tool_call_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    """Hooks get the error result of a raising call, and cannot abort the turn themselves."""
+    from on_core._internal.loop import tool_dispatch
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    class Unprintable(Exception):
+        # HookDispatcher records handler errors, so only a failure to format one escapes it.
+        def __str__(self) -> str:
+            raise RuntimeError("boom")
+
+    post_hooks: list[events.HookEvent] = []
+
+    def post_hook(event: events.HookEvent) -> None:
+        post_hooks.append(event)
+        if failing == "post_tool_use":
+            raise Unprintable
+
+    if failing != "post_tool_use":
+        monkeypatch.setattr(tool_dispatch, failing, boom)
+
+    note = tmp_path / "note.txt"
+    note.write_text("hello world\n", encoding="utf-8")
+    fake = FakeLLM(
+        [
+            (
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call-1",
+                            "type": "function",
+                            "function": {
+                                "name": "read",
+                                "arguments": json.dumps({"path": str(note)}),
+                            },
+                        }
+                    ],
+                },
+                {"prompt_tokens": 30, "completion_tokens": 10},
+                "tool_calls",
+            ),
+            (
+                {"role": "assistant", "content": "recovered"},
+                {"prompt_tokens": 50, "completion_tokens": 5},
+                "stop",
+            ),
+        ]
+    )
+    seen: list[events.SessionEvent] = []
+
+    async with Engine() as engine:
+        engine.save_connection(views.ConnectionInput(name="c", api_key="k", default_model="m"))
+        engine.add_hook("post_tool_use", post_hook)
+        session = engine.create_session(tmp_path)
+        session._session_orchestrator.llm_client = fake
+        await session.start(on_event=seen.append)
+        try:
+            assert await session.submit("go") == "recovered"
+        finally:
+            await session.close()
+
+    tool_msgs = [m for m in fake.requests[1] if m.get("role") == "tool"]
+    assert [m["content"] for m in tool_msgs] == ["Error: RuntimeError: boom"]
+    result_events = [e for e in seen if isinstance(e, events.ToolResultSessionEvent)]
+    assert [e.result for e in result_events] == ["Error: RuntimeError: boom"]
+
+    assert len(post_hooks) == 1
+    assert post_hooks[0].executed is (failing != "authorize_tool_call")
+    if failing == "post_tool_use":
+        assert "hello world" in post_hooks[0].result
+    else:
+        assert post_hooks[0].result == "Error: RuntimeError: boom"
+
+
 async def test_oversized_surrogate_tool_output_falls_back_without_empty_spill(
     tmp_path: Path,
 ) -> None:
