@@ -348,6 +348,72 @@ def build_remove_project_dialog(
     )
 
 
+def build_workspace_confirm_dialog(
+    palette: Palette,
+    *,
+    display_path: str,
+    on_cancel: Callable[[], None],
+    on_confirm: Callable[[], None],
+) -> ft.AlertDialog:
+    """Remind the user that files in a selected workspace can be modified."""
+    body = ft.Container(
+        width=420,
+        content=ft.Column(
+            [
+                ft.Text(
+                    "The agent can read and modify files in this folder in Build mode.",
+                    size=palette.fs(13),
+                    color=palette.text_secondary,
+                    style=ft.TextStyle(height=1.5),
+                ),
+                ft.Container(
+                    content=ft.Row(
+                        [
+                            ft.Icon(
+                                ft.Icons.FOLDER_OUTLINED,
+                                size=14,
+                                color=palette.text_tertiary,
+                            ),
+                            ft.Text(
+                                display_path,
+                                size=palette.fs(11.5),
+                                style=mono_style(
+                                    palette,
+                                    size=11.5,
+                                    color=palette.text_secondary,
+                                ),
+                                expand=True,
+                            ),
+                        ],
+                        spacing=8,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                    bgcolor=palette.code_bg,
+                    border=ft.Border.all(1, palette.border),
+                    border_radius=8,
+                    padding=ft.Padding.symmetric(horizontal=11, vertical=9),
+                ),
+            ],
+            spacing=12,
+            tight=True,
+        ),
+    )
+    return _modal_dialog(
+        palette,
+        title="Open this workspace?",
+        content=body,
+        actions=[
+            _outlined_button(palette, "Cancel", lambda _e: on_cancel(), subtle=True),
+            _filled_button(
+                palette,
+                "Open workspace",
+                lambda _e: on_confirm(),
+            ),
+        ],
+        on_dismiss=lambda _e: on_cancel(),
+    )
+
+
 def build_new_project_dialog(
     palette: Palette,
     *,
@@ -454,7 +520,8 @@ def build_new_project_dialog(
         content=ft.Column(
             [
                 ft.Text(
-                    "Create a new project folder and open it as your workspace.",
+                    "Create a new project folder. The agent can read and modify "
+                    "files inside it in Build mode.",
                     size=palette.fs(12.5),
                     color=palette.text_secondary,
                     style=ft.TextStyle(height=1.45),

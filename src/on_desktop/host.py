@@ -67,6 +67,7 @@ from .ui.dialogs import (
     build_ask_user_dialog,
     build_new_project_dialog,
     build_remove_project_dialog,
+    build_workspace_confirm_dialog,
 )
 from .ui.dropdown import build_autocomplete_dropdown
 from .ui.model_picker import build_model_picker_dialog
@@ -1306,6 +1307,40 @@ class DesktopHost:
             self._seed_composer("")
         self._refresh()
 
+    async def _confirm_workspace_access(self, workspace: Path) -> bool:
+        """Ask the user to confirm opening ``workspace`` before activating it."""
+        async with self._modal_lock:
+            if self._closing:
+                return False
+            loop = asyncio.get_running_loop()
+            confirmed: asyncio.Future[bool] = loop.create_future()
+            opened = False
+
+            def close_dialog() -> None:
+                nonlocal opened
+                if opened:
+                    opened = False
+                    self.page.pop_dialog()
+
+            def resolve(allow: bool) -> None:
+                if confirmed.done():
+                    return
+                confirmed.set_result(allow)
+                close_dialog()
+
+            try:
+                dialog = build_workspace_confirm_dialog(
+                    self._palette(),
+                    display_path=format_workspace(workspace),
+                    on_cancel=lambda: resolve(False),
+                    on_confirm=lambda: resolve(True),
+                )
+                self.page.show_dialog(dialog)
+                opened = True
+                return await confirmed
+            finally:
+                close_dialog()
+
     async def pick_workspace(self) -> None:
         if self._closing or self._picker is None:
             return
@@ -1334,6 +1369,8 @@ class DesktopHost:
         if not workspace.is_dir():
             if active_entry is not None:
                 self._event(active_entry, add_note, f"Not a directory: {workspace}")
+            return
+        if not await self._confirm_workspace_access(workspace):
             return
         await self._activate_workspace(workspace)
 

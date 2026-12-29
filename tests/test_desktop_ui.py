@@ -444,3 +444,39 @@ def test_approval_write_diff_handles_exists_oserror(
     )
     assert any("The existing file could not be read" in t for t in texts)
     assert any("CURRENT (UNREADABLE)" in t for t in texts)
+
+
+def test_workspace_confirm_dialog_renders_modify_warning_and_actions() -> None:
+    from on_desktop.ui.dialogs import (
+        build_new_project_dialog,
+        build_workspace_confirm_dialog,
+    )
+    from on_desktop.ui.theme import build_palette
+
+    palette = build_palette("light")
+    choices: list[str] = []
+    dialog = build_workspace_confirm_dialog(
+        palette,
+        display_path="~/projects/demo",
+        on_cancel=lambda: choices.append("cancel"),
+        on_confirm=lambda: choices.append("confirm"),
+    )
+    texts = _texts(dialog.content)
+    assert any("modify" in t for t in texts)
+    assert "~/projects/demo" in texts
+    assert len(dialog.actions) == 2
+    dialog.actions[0].on_click(None)
+    dialog.actions[1].on_click(None)
+    assert choices == ["cancel", "confirm"]
+
+    new_dialog, _set_loc, _set_err = build_new_project_dialog(
+        palette,
+        initial_location="~/projects",
+        initial_tooltip="/Users/test/projects",
+        can_browse=False,
+        on_browse=lambda: None,
+        on_submit=lambda _name: None,
+        on_cancel=lambda: None,
+        on_update=lambda: None,
+    )
+    assert any("modify" in t for t in _texts(new_dialog.content))

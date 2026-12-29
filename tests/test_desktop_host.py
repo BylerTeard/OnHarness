@@ -314,6 +314,65 @@ async def test_desktop_host_confirm_tool_resets_waiting_if_dialog_build_fails(
             await host._shutdown()
 
 
+async def test_desktop_host_pick_workspace_confirms_before_activating(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    initial_ws = tmp_path / "initial"
+    initial_ws.mkdir()
+    picked_ws = tmp_path / "picked"
+    picked_ws.mkdir()
+    root = tmp_path / "desktop"
+
+    class FakePicker:
+        async def get_directory_path(self, **_kwargs: object) -> str:
+            return str(picked_ws)
+
+    callbacks: list[dict[str, Any]] = []
+
+    def fake_confirm_dialog(_palette, **kwargs):
+        callbacks.append(kwargs)
+        return object()
+
+    monkeypatch.setattr(
+        "on_desktop.host.build_workspace_confirm_dialog", fake_confirm_dialog
+    )
+    page = FakePage()
+
+    async with Engine() as engine:
+        host = DesktopHost(
+            page,  # type: ignore[arg-type]
+            engine,
+            DesktopConfig(),
+            root / "desktop.json",
+            fallback_workspace=initial_ws,
+        )
+        try:
+            await host.mount()
+            await host._open_session(initial_ws)
+            host._picker = FakePicker()  # type: ignore[assignment]
+
+            # Cancel keeps the current workspace unchanged.
+            task_cancel = asyncio.create_task(host.pick_workspace())
+            await asyncio.sleep(0.02)
+            assert len(callbacks) == 1
+            callbacks[-1]["on_cancel"]()
+            await asyncio.wait_for(task_cancel, timeout=1.0)
+            assert Path(host.active.session.snapshot().workspace) == initial_ws.resolve()
+            assert page.popped == 1
+
+            # Confirm activates the selected workspace.
+            task_confirm = asyncio.create_task(host.pick_workspace())
+            await asyncio.sleep(0.02)
+            assert len(callbacks) == 2
+            callbacks[-1]["on_confirm"]()
+            await asyncio.wait_for(task_confirm, timeout=1.0)
+            assert Path(host.active.session.snapshot().workspace) == picked_ws.resolve()
+            assert page.popped == 2
+        finally:
+            await host._shutdown()
+
+
 def test_transcript_codec_round_trip_and_version_guard() -> None:
     from on_desktop.state.transcript import (
         AssistantItem,
