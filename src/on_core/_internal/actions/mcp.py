@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 import tempfile
 from collections.abc import Mapping, Sequence
 from contextlib import AsyncExitStack
@@ -15,7 +16,7 @@ import httpx2
 from mcp import ClientSession, StdioServerParameters
 from mcp import types as mcp_types
 from mcp.client.sse import sse_client
-from mcp.client.stdio import stdio_client
+from mcp.client.stdio import DEFAULT_INHERITED_ENV_VARS, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 
 from ..primitives.persistence import write_json
@@ -447,6 +448,37 @@ def _format_call_result(result: mcp_types.Result) -> str:
     return text
 
 
+def _build_stdio_env(
+    shell_env: Mapping[str, str],
+    configured_env: Sequence[tuple[str, str]] | Mapping[str, str],
+    *,
+    allowlist: Sequence[str] = DEFAULT_INHERITED_ENV_VARS,
+    case_insensitive: bool | None = None,
+) -> dict[str, str]:
+    """Build a minimal stdio MCP environment from ``shell_env`` + ``configured_env``.
+
+    Only keys in ``allowlist`` (defaulting to the MCP SDK's
+    ``DEFAULT_INHERITED_ENV_VARS``) are inherited from ``shell_env``, and
+    shell-function values starting with ``()`` are skipped. Explicit
+    ``configured_env`` entries are always applied on top.
+    """
+    fold_case = (sys.platform == "win32") if case_insensitive is None else case_insensitive
+    normalize = str.upper if fold_case else str
+    allowed = {normalize(key) for key in allowlist}
+
+    merged: dict[str, tuple[str, str]] = {}
+    for key, value in shell_env.items():
+        norm = normalize(key)
+        if norm in allowed and not value.startswith("()"):
+            merged[norm] = (key, value)
+
+    items = configured_env.items() if isinstance(configured_env, Mapping) else configured_env
+    for key, value in items:
+        merged[normalize(key)] = (key, value)
+
+    return dict(merged.values())
+
+
 class _ServerConnection:
     """Own one MCP SDK transport + ClientSession inside a dedicated asyncio task."""
 
@@ -500,8 +532,7 @@ class _ServerConnection:
         try:
             async with AsyncExitStack() as stack:
                 if self.config.transport == "stdio":
-                    base_env = await shell_environment()
-                    base_env.update(self.config.env)
+                    base_env = _build_stdio_env(await shell_environment(), self.config.env)
                     params = StdioServerParameters(
                         command=self.config.command,
                         args=list(self.config.args),

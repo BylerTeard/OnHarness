@@ -482,3 +482,146 @@ async def test_mcp_meta_tools_dispatch_and_permission_matrix(tmp_path: Path) -> 
         )
         assert called == "srv.ping({'x': 1})"
         await session.close()
+
+
+def test_build_stdio_env_filters_secrets_and_applies_configured_env() -> None:
+    from on_core._internal.actions.mcp import _build_stdio_env
+
+    # POSIX: keep only allowlisted vars (including login-shell PATH), drop secrets & () funcs.
+    posix_allowlist = ("HOME", "LOGNAME", "PATH", "SHELL", "TERM", "USER")
+    shell_env = {
+        "HOME": "/Users/alice",
+        "PATH": "/opt/homebrew/bin:/usr/bin:/bin",
+        "USER": "alice",
+        "TERM": "() { :; }; echo pwned",
+        "OPENAI_API_KEY": "sk-secret",
+        "AWS_SECRET_ACCESS_KEY": "aws-secret",
+        "GITHUB_TOKEN": "ghp-secret",
+        "FLET_PLATFORM": "darwin",
+        "CUSTOM_SECRET": "do-not-leak",
+    }
+    env = _build_stdio_env(
+        shell_env,
+        (("MCP_TOKEN", "explicit-token"), ("PATH", "/custom/bin:/usr/bin")),
+        allowlist=posix_allowlist,
+        case_insensitive=False,
+    )
+    assert env == {
+        "HOME": "/Users/alice",
+        "PATH": "/custom/bin:/usr/bin",
+        "USER": "alice",
+        "MCP_TOKEN": "explicit-token",
+    }
+
+    # Windows: case-insensitive matching keeps mixed-case base keys and deduplicates overrides.
+    win_allowlist = ("PATH", "SYSTEMROOT", "TEMP", "USERPROFILE")
+    win_shell_env = {
+        "Path": r"C:\Windows\System32",
+        "SystemRoot": r"C:\Windows",
+        "Temp": r"C:\Temp",
+        "OPENAI_API_KEY": "sk-secret",
+        "AWS_SECRET_ACCESS_KEY": "aws-secret",
+    }
+    win_env = _build_stdio_env(
+        win_shell_env,
+        (("PATH", r"C:\Custom\Bin"), ("SERVER_API_KEY", "srv-only")),
+        allowlist=win_allowlist,
+        case_insensitive=True,
+    )
+    assert win_env == {
+        "SystemRoot": r"C:\Windows",
+        "Temp": r"C:\Temp",
+        "PATH": r"C:\Custom\Bin",
+        "SERVER_API_KEY": "srv-only",
+    }
+    assert "Path" not in win_env
+
+
+async def test_stdio_server_connection_does_not_leak_ambient_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import asynccontextmanager
+
+    from on_core._internal.actions import mcp as mcp_mod
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-ambient-secret")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "aws-ambient-secret")
+    monkeypatch.setenv("ON_HARNESS_SHELL_ENV", "off")
+
+    captured: list[dict[str, str] | None] = []
+
+    @asynccontextmanager
+    async def fake_stdio_client(params, errlog=None):
+        captured.append(params.env)
+        yield (object(), object())
+
+    class FakeSession:
+        def __init__(self, _read, _write) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return False
+
+        async def initialize(self) -> None:
+            pass
+
+        async def list_tools(self, *, params=None):
+            return type("Resp", (), {"tools": [], "next_cursor": None})()
+
+    monkeypatch.setattr(mcp_mod, "stdio_client", fake_stdio_client)
+    monkeypatch.setattr(mcp_mod, "ClientSession", FakeSession)
+
+    cfg = parse_mcp_server_spec(
+        {
+            "name": "fs",
+            "transport": "stdio",
+            "command": "npx",
+            "args": ["-y", "server"],
+            "env": {"FS_TOKEN": "allowed-explicit-secret"},
+            "enabled": True,
+        }
+    )
+
+    # 1. Real os.environ path: ambient secrets never reach stdio_client.
+    conn = mcp_mod._ServerConnection(cfg)
+    try:
+        await conn.connect()
+        assert conn.state == "connected"
+        assert len(captured) == 1
+        sent_env = captured[0]
+        assert sent_env is not None
+        assert "OPENAI_API_KEY" not in sent_env
+        assert "AWS_SECRET_ACCESS_KEY" not in sent_env
+        assert "ON_HARNESS_SHELL_ENV" not in sent_env
+        assert sent_env["FS_TOKEN"] == "allowed-explicit-secret"
+        assert any(k.upper() == "PATH" for k in sent_env)
+    finally:
+        await conn.close()
+
+    # 2. Login-shell snapshot path: login PATH is preserved while rc secrets are stripped.
+    async def fake_login_shell_env() -> dict[str, str]:
+        return {
+            "PATH": "/opt/homebrew/bin:/usr/bin:/bin",
+            "ANTHROPIC_API_KEY": "sk-ant-from-zshrc",
+            "GITHUB_TOKEN": "ghp-from-zshrc",
+            "FLET_PLATFORM": "darwin",
+        }
+
+    monkeypatch.setattr(mcp_mod, "shell_environment", fake_login_shell_env)
+    conn2 = mcp_mod._ServerConnection(cfg)
+    try:
+        await conn2.connect()
+        assert conn2.state == "connected"
+        assert len(captured) == 2
+        sent_env2 = captured[1]
+        assert sent_env2 is not None
+        assert sent_env2.get("PATH") == "/opt/homebrew/bin:/usr/bin:/bin"
+        assert sent_env2["FS_TOKEN"] == "allowed-explicit-secret"
+        assert "ANTHROPIC_API_KEY" not in sent_env2
+        assert "GITHUB_TOKEN" not in sent_env2
+        assert "FLET_PLATFORM" not in sent_env2
+    finally:
+        await conn2.close()
