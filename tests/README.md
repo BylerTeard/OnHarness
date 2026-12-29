@@ -21,6 +21,7 @@ Focused, deterministic, offline tests covering `on_core` and `on_desktop`
 | `test_host_tools.py` | Removed host-tool API guard |
 | `test_extensions.py` | Hooks (veto, prepend, error ring, remove), Memory (`user`/`project`, dedup, `subscribe()`), Skills (override, separate data dirs), MCP spec/meta-tools/permissions |
 | `test_desktop_host.py` | `DesktopHost` with `Engine()`, memory cache invalidation, `AskUser`/`Confirm` modal serialization, `transcript_codec` round-trip |
+| `test_desktop_ui.py` | Headless Flet component regression: MCP form drafts survive re-renders and save the edited values |
 
 ## Running
 
