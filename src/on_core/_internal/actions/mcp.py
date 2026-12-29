@@ -279,6 +279,33 @@ def parse_mcp_config_mapping(
     return tuple(configs), tuple(warnings)
 
 
+def _serialize_mcp_server(cfg: McpServerInternal) -> dict[str, object]:
+    """Serialize one validated MCP server into its ``mcpServers`` entry."""
+    entry: dict[str, object] = {"transport": cfg.transport}
+    if cfg.transport == "stdio":
+        entry["command"] = cfg.command
+        if cfg.args:
+            entry["args"] = list(cfg.args)
+        if cfg.cwd:
+            entry["cwd"] = cfg.cwd
+        if cfg.env:
+            entry["env"] = dict(cfg.env)
+    else:
+        entry["url"] = cfg.url
+        if cfg.headers:
+            entry["headers"] = dict(cfg.headers)
+    entry["enabled"] = cfg.enabled
+    if cfg.timeout_s != MCP_TIMEOUT_DEFAULT:
+        entry["timeout"] = int(cfg.timeout_s) if cfg.timeout_s.is_integer() else cfg.timeout_s
+    if cfg.connect_timeout_s != MCP_CONNECT_TIMEOUT_DEFAULT:
+        entry["connect_timeout"] = (
+            int(cfg.connect_timeout_s)
+            if cfg.connect_timeout_s.is_integer()
+            else cfg.connect_timeout_s
+        )
+    return entry
+
+
 def serialize_mcp_servers(
     servers: Sequence[McpServerInternal],
 ) -> dict[str, dict[str, object]]:
@@ -290,30 +317,56 @@ def serialize_mcp_servers(
         if name in seen:
             raise ValueError(f"duplicate MCP server name '{name}'")
         seen.add(name)
-        entry: dict[str, object] = {"transport": cfg.transport}
-        if cfg.transport == "stdio":
-            entry["command"] = cfg.command
-            if cfg.args:
-                entry["args"] = list(cfg.args)
-            if cfg.cwd:
-                entry["cwd"] = cfg.cwd
-            if cfg.env:
-                entry["env"] = dict(cfg.env)
-        else:
-            entry["url"] = cfg.url
-            if cfg.headers:
-                entry["headers"] = dict(cfg.headers)
-        entry["enabled"] = cfg.enabled
-        if cfg.timeout_s != MCP_TIMEOUT_DEFAULT:
-            entry["timeout"] = int(cfg.timeout_s) if cfg.timeout_s.is_integer() else cfg.timeout_s
-        if cfg.connect_timeout_s != MCP_CONNECT_TIMEOUT_DEFAULT:
-            entry["connect_timeout"] = (
-                int(cfg.connect_timeout_s)
-                if cfg.connect_timeout_s.is_integer()
-                else cfg.connect_timeout_s
-            )
-        serialized[name] = entry
+        serialized[name] = _serialize_mcp_server(cfg)
     return serialized
+
+
+def _load_raw_mcp_document(path: Path) -> tuple[dict[str, object], dict[str, object]]:
+    """Read ``mcp.json`` strictly before mutating, refusing to overwrite broken files."""
+    if not path.exists():
+        return {}, {}
+    try:
+        data: object = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise ValueError(
+            f"Could not save over {path.name}: existing file cannot be parsed ({exc}). "
+            "Fix or remove it before saving."
+        ) from exc
+    if not isinstance(data, dict):
+        raise ValueError(
+            f"Could not save over {path.name}: root must be a JSON object. "
+            "Fix or remove it before saving."
+        )
+    raw_servers = data.get("mcpServers")
+    if raw_servers is None and "mcpServers" not in data:
+        servers_map: dict[str, object] = {}
+    elif not isinstance(raw_servers, dict):
+        raise ValueError(
+            f"Could not save over {path.name}: 'mcpServers' must be a JSON object. "
+            "Fix or remove it before saving."
+        )
+    else:
+        servers_map = dict(raw_servers)
+    return dict(data), servers_map
+
+
+def _find_raw_server_key(raw_servers: Mapping[str, object], name: str) -> str | None:
+    """Locate the raw key in ``mcpServers`` matching ``name`` (exact or trimmed)."""
+    if name in raw_servers:
+        return name
+    for key in raw_servers:
+        if isinstance(key, str) and key.strip() == name:
+            return key
+    return None
+
+
+def _write_mcp_document(
+    path: Path,
+    document: dict[str, object],
+    raw_servers: Mapping[str, object],
+) -> None:
+    document["mcpServers"] = dict(raw_servers)
+    write_json(path, document, mode="replace")
 
 
 def load_mcp_config(
@@ -327,7 +380,7 @@ def load_mcp_config(
     if not path.exists():
         return (), ()
     try:
-        data: object = json.loads(path.read_text(encoding="utf-8"))
+        data: object = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeError, ValueError) as exc:
         return (), (f"Could not read MCP config ({path.name}): {exc}",)
     if not isinstance(data, dict):
@@ -340,11 +393,8 @@ def load_mcp_config(
 
 def save_mcp_config(path: Path, servers: Sequence[McpServerInternal]) -> None:
     """Atomically write ``servers`` to ``mcp.json`` (0600), preserving other keys."""
-    write_json(
-        path,
-        {"mcpServers": serialize_mcp_servers(servers)},
-        mode="merge",
-    )
+    document, _ = _load_raw_mcp_document(path)
+    _write_mcp_document(path, document, serialize_mcp_servers(servers))
 
 
 _MAX_LIST_PAGES = 20
@@ -741,13 +791,6 @@ class _ServerConnection:
 _INLINE_SCHEMA_LIMIT = 10
 
 
-def _server_index(configs: Sequence[McpServerInternal], name: str) -> int:
-    for index, item in enumerate(configs):
-        if item.name == name:
-            return index
-    raise ValueError(f"unknown MCP server '{name}'")
-
-
 class McpManager:
     """Manage MCP server connections and serve ``mcp_list`` / ``mcp_call``."""
 
@@ -782,39 +825,54 @@ class McpManager:
         existing_name: str | None = None,
     ) -> tuple[str, ...]:
         """Persist an added/edited server and reload."""
-        disk_configs, _ = load_mcp_config(self._config_path)
-        current = list(disk_configs)
-        names = {item.name for item in current}
-        if existing_name is not None:
-            index = _server_index(current, existing_name)
-            if config.name != existing_name and config.name in names:
-                raise ValueError(f"MCP server '{config.name}' already exists")
-            current[index] = config
-        else:
-            if config.name in names:
-                raise ValueError(f"MCP server '{config.name}' already exists")
-            current.append(config)
+        async with self._lock:
+            document, raw_servers = _load_raw_mcp_document(self._config_path)
+            target_name = config.name.strip()
+            serialized = _serialize_mcp_server(config)
+            if existing_name is not None:
+                old_key = _find_raw_server_key(raw_servers, existing_name)
+                if old_key is None:
+                    raise ValueError(f"unknown MCP server '{existing_name}'")
+                conflict = _find_raw_server_key(raw_servers, target_name)
+                if conflict is not None and conflict != old_key:
+                    raise ValueError(f"MCP server '{target_name}' already exists")
+                updated: dict[str, object] = {}
+                for key, value in raw_servers.items():
+                    if key == old_key:
+                        updated[target_name] = serialized
+                    else:
+                        updated[key] = value
+                raw_servers = updated
+            else:
+                if _find_raw_server_key(raw_servers, target_name) is not None:
+                    raise ValueError(f"MCP server '{target_name}' already exists")
+                raw_servers[target_name] = serialized
 
-        save_mcp_config(self._config_path, current)
-        return await self.reload()
+            _write_mcp_document(self._config_path, document, raw_servers)
+            return await self._reload_locked()
 
     async def toggle_server(self, name: str, enabled: bool) -> tuple[str, ...]:
         """Update a server's enabled flag, persist, and reload."""
-        disk_configs, _ = load_mcp_config(self._config_path)
-        current = list(disk_configs)
-        index = _server_index(current, name)
-        current[index] = replace(current[index], enabled=enabled)
-        save_mcp_config(self._config_path, current)
-        return await self.reload()
+        async with self._lock:
+            document, raw_servers = _load_raw_mcp_document(self._config_path)
+            key = _find_raw_server_key(raw_servers, name)
+            if key is None:
+                raise ValueError(f"unknown MCP server '{name}'")
+            cfg = _parse_server(name, raw_servers[key])
+            raw_servers[key] = _serialize_mcp_server(replace(cfg, enabled=enabled))
+            _write_mcp_document(self._config_path, document, raw_servers)
+            return await self._reload_locked()
 
     async def delete_server(self, name: str) -> tuple[str, ...]:
         """Remove a server, persist, and reload."""
-        disk_configs, _ = load_mcp_config(self._config_path)
-        current = list(disk_configs)
-        index = _server_index(current, name)
-        del current[index]
-        save_mcp_config(self._config_path, current)
-        return await self.reload()
+        async with self._lock:
+            document, raw_servers = _load_raw_mcp_document(self._config_path)
+            key = _find_raw_server_key(raw_servers, name)
+            if key is None:
+                raise ValueError(f"unknown MCP server '{name}'")
+            del raw_servers[key]
+            _write_mcp_document(self._config_path, document, raw_servers)
+            return await self._reload_locked()
 
     async def start(self) -> tuple[str, ...]:
         """Connect all enabled servers once; returns non-fatal warnings."""
@@ -827,9 +885,12 @@ class McpManager:
     async def reload(self) -> tuple[str, ...]:
         """Re-read ``mcp.json``, recycle connections, and reconnect."""
         async with self._lock:
-            await self._close_connections()
-            self._started = True
-            return await self._connect_current()
+            return await self._reload_locked()
+
+    async def _reload_locked(self) -> tuple[str, ...]:
+        await self._close_connections()
+        self._started = True
+        return await self._connect_current()
 
     async def close(self) -> None:
         """Close every active server connection cleanly (idempotent)."""

@@ -932,3 +932,109 @@ async def test_mcp_connection_marks_dead_and_reconnects_on_transport_crash(
         assert conn.state == "connected"
     finally:
         await conn.close()
+
+
+async def test_mcp_config_preserves_bom_top_level_keys_and_malformed_entries(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    from on_core._internal.actions import mcp as mcp_mod
+
+    # 1. Corrupt JSON or invalid structure: refuse to overwrite on any mutation.
+    bad_path = tmp_path / "bad_mcp.json"
+    bad_content = "{bad json"
+    bad_path.write_text(bad_content, encoding="utf-8")
+    bad_mgr = mcp_mod.McpManager(bad_path)
+    new_cfg = parse_mcp_server_spec(
+        {"name": "added", "transport": "stdio", "command": "echo", "enabled": False}
+    )
+    with pytest.raises(ValueError, match="cannot be parsed"):
+        await bad_mgr.save_server(new_cfg)
+    assert bad_path.read_text(encoding="utf-8") == bad_content
+
+    bad_root_path = tmp_path / "list_mcp.json"
+    bad_root_path.write_text("[]\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="JSON object"):
+        await mcp_mod.McpManager(bad_root_path).save_server(new_cfg)
+    assert bad_root_path.read_text(encoding="utf-8") == "[]\n"
+
+    bad_servers_path = tmp_path / "bad_servers_mcp.json"
+    bad_servers_path.write_text('{"mcpServers": []}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="mcpServers"):
+        await mcp_mod.McpManager(bad_servers_path).save_server(new_cfg)
+    assert bad_servers_path.read_text(encoding="utf-8") == '{"mcpServers": []}\n'
+
+    # 2. UTF-8 BOM + top-level custom key: loads cleanly and preserves both on save.
+    bom_path = tmp_path / "bom_mcp.json"
+    bom_payload = {
+        "custom": 42,
+        "mcpServers": {
+            "keepme": {
+                "transport": "stdio",
+                "command": "echo",
+                "enabled": False,
+            }
+        },
+    }
+    bom_path.write_bytes(b"\xef\xbb\xbf" + json.dumps(bom_payload).encode("utf-8"))
+    configs, warnings = mcp_mod.load_mcp_config(bom_path)
+    assert warnings == ()
+    assert [c.name for c in configs] == ["keepme"]
+
+    bom_mgr = mcp_mod.McpManager(bom_path)
+    try:
+        await bom_mgr.save_server(new_cfg)
+        saved = json.loads(bom_path.read_text(encoding="utf-8"))
+        assert saved["custom"] == 42
+        assert set(saved["mcpServers"]) == {"keepme", "added"}
+    finally:
+        await bom_mgr.close()
+
+    # 3. Partially malformed mcp.json (good + typo): toggling/saving/deleting
+    # another server preserves the malformed entry and top-level keys untouched.
+    partial_path = tmp_path / "partial_mcp.json"
+    typo_entry = {
+        "transport": "stdio",
+        "command": "echo",
+        "timeout": "60s",  # invalid string timeout
+        "enabled": False,
+    }
+    partial_payload = {
+        "meta": {"owner": "user"},
+        "mcpServers": {
+            "good": {"transport": "stdio", "command": "echo", "enabled": False},
+            "typo": typo_entry,
+        },
+    }
+    partial_path.write_text(json.dumps(partial_payload), encoding="utf-8")
+    partial_mgr = mcp_mod.McpManager(partial_path)
+    try:
+        # Cannot silently overwrite a malformed entry with the same name when adding.
+        dup_typo = parse_mcp_server_spec(
+            {"name": "typo", "transport": "stdio", "command": "echo", "enabled": False}
+        )
+        with pytest.raises(ValueError, match="already exists"):
+            await partial_mgr.save_server(dup_typo)
+
+        # Adding a new server keeps both 'good' and 'typo' intact.
+        warnings_after_add = await partial_mgr.save_server(new_cfg)
+        assert any("typo" in w for w in warnings_after_add)
+        doc_after_add = json.loads(partial_path.read_text(encoding="utf-8"))
+        assert doc_after_add["meta"] == {"owner": "user"}
+        assert doc_after_add["mcpServers"]["typo"] == typo_entry
+        assert set(doc_after_add["mcpServers"]) == {"good", "typo", "added"}
+
+        # Toggling 'good' preserves 'typo' and updates only 'good'.
+        await partial_mgr.toggle_server("good", False)
+        doc_after_toggle = json.loads(partial_path.read_text(encoding="utf-8"))
+        assert doc_after_toggle["mcpServers"]["typo"] == typo_entry
+        assert doc_after_toggle["mcpServers"]["good"]["enabled"] is False
+
+        # Deleting 'added' preserves 'good' and 'typo'.
+        await partial_mgr.delete_server("added")
+        doc_after_del = json.loads(partial_path.read_text(encoding="utf-8"))
+        assert doc_after_del["mcpServers"]["typo"] == typo_entry
+        assert set(doc_after_del["mcpServers"]) == {"good", "typo"}
+    finally:
+        await partial_mgr.close()
