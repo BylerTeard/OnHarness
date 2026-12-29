@@ -10,6 +10,7 @@ import pytest
 from on_core import Engine, events, views
 from on_core._internal.actions.mcp import parse_mcp_server_spec
 from on_core._internal.loop.tool_dispatch import call_tool_function
+from on_core._internal.state import memory
 from on_core._internal.state.skills import entries, parse_skill_meta, split_frontmatter
 
 
@@ -93,6 +94,27 @@ async def test_memory_crud_dedup_project_isolation_and_subscribe(tmp_path: Path)
         engine.delete_memory(proj.id, workspace=ws)
         assert engine.memories(workspace=ws) == ()
         unsub()
+
+
+def test_memory_search_normalizes_phrase_whitespace(tmp_path: Path) -> None:
+    phrase = memory.create_manual(tmp_path, {"content": "react hooks guide"})
+    pinned = memory.create_manual(tmp_path, {"content": "hooks in react", "pinned": True})
+
+    assert memory.search_entries([pinned, phrase], " React  \t\nHOOKS ") == (phrase, pinned)
+
+
+def test_memory_search_scores_each_token_once(tmp_path: Path) -> None:
+    repeated = memory.create_manual(tmp_path, {"content": "use python daily"})
+    pinned = memory.create_manual(tmp_path, {"content": "rust only", "pinned": True})
+
+    assert memory.search_entries([repeated, pinned], "use USE rust") == (pinned, repeated)
+
+
+def test_memory_search_keeps_repeated_words_in_phrases(tmp_path: Path) -> None:
+    phrase = memory.create_manual(tmp_path, {"content": "very very useful"})
+    pinned = memory.create_manual(tmp_path, {"content": "very useful", "pinned": True})
+
+    assert memory.search_entries([pinned, phrase], "very very useful") == (phrase, pinned)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX symlink permissions")
