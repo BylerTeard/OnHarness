@@ -760,6 +760,7 @@ class DesktopHost:
                 entry,
                 request.tool_name,
                 request.args,
+                path_args=request.path_args,
             ),
             on_ask_user=lambda request: self.ask_user(entry, request),
             on_local_command=lambda text: self._handle_local_command(entry, text),
@@ -1936,6 +1937,8 @@ class DesktopHost:
         entry: _SessionEntry,
         name: str,
         args: dict[str, object],
+        *,
+        path_args: tuple[str, ...] = (),
     ) -> str:
         """Ask the user to approve a tool call (deny or allow_once)."""
         async with self._modal_lock:
@@ -1949,12 +1952,12 @@ class DesktopHost:
             loop = asyncio.get_running_loop()
             decision: asyncio.Future[str] = loop.create_future()
 
-            closed = False
+            opened = False
 
             def close_dialog() -> None:
-                nonlocal closed
-                if not closed:
-                    closed = True
+                nonlocal opened
+                if opened:
+                    opened = False
                     self.page.pop_dialog()
 
             def resolve(choice: str) -> None:
@@ -1963,16 +1966,18 @@ class DesktopHost:
                 decision.set_result(choice)
                 close_dialog()
 
-            view = entry.session.snapshot()
-            dialog = build_approval_dialog(
-                palette,
-                name=name,
-                args=args,
-                workspace=Path(view.workspace),
-                on_decision=resolve,
-            )
-            self.page.show_dialog(dialog)
             try:
+                view = entry.session.snapshot()
+                dialog = build_approval_dialog(
+                    palette,
+                    name=name,
+                    args=args,
+                    workspace=Path(view.workspace),
+                    on_decision=resolve,
+                    path_args=path_args,
+                )
+                self.page.show_dialog(dialog)
+                opened = True
                 return await decision
             finally:
                 # Stop (or a shutdown) cancels this await. Without closing here the

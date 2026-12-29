@@ -373,6 +373,7 @@ async def authorize_tool_call(
                 reason=decision.reason,
                 stage=decision.stage,
                 rule_id=decision.rule_id,
+                path_args=tool.path_args,
             )
         except Exception as exc:
             return f"Error: {type(exc).__name__}: {exc}"

@@ -139,6 +139,7 @@ def build_approval_dialog(
     args: dict[str, object],
     workspace: Path,
     on_decision: Callable[[str], None],
+    path_args: Sequence[str] = (),
 ) -> ft.AlertDialog:
     """Build the tool confirmation modal (Deny / Allow once)."""
     actions: list[ft.Control] = [
@@ -153,7 +154,7 @@ def build_approval_dialog(
         palette,
         title=approval_title(name),
         title_bottom=8,
-        content=approval_content(palette, name, args, workspace),
+        content=approval_content(palette, name, args, workspace, path_args=path_args),
         actions=actions,
         on_dismiss=lambda _e: on_decision("deny"),
     )

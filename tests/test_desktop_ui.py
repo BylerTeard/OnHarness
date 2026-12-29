@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -300,3 +301,146 @@ async def test_mcp_edit_form_keeps_and_saves_edits() -> None:
             )
         ]
         assert harness.form() is None
+
+
+def test_approval_content_handles_unresolvable_workspace_and_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from on_desktop.ui.approval import approval_content
+    from on_desktop.ui.theme import build_palette
+
+    palette = build_palette("light")
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    outside = tmp_path / "outside.txt"
+
+    # Normal path inside vs outside workspace.
+    inside_texts = _texts(
+        approval_content(
+            palette, "read", {"path": "inside.txt"}, ws, path_args=("path",)
+        )
+    )
+    assert not any("outside the workspace" in t for t in inside_texts)
+    assert not any("Could not verify" in t for t in inside_texts)
+
+    outside_texts = _texts(
+        approval_content(
+            palette, "read", {"path": str(outside)}, ws, path_args=("path",)
+        )
+    )
+    assert any("Targets a path outside the workspace:" in t for t in outside_texts)
+
+    # Arbitrary tool with custom path_args works without hardcoding tool names.
+    multi_texts = _texts(
+        approval_content(
+            palette,
+            "custom_copy",
+            {"src": "inside.txt", "dst": str(outside)},
+            ws,
+            path_args=("src", "dst"),
+        )
+    )
+    assert any("Targets a path outside the workspace:" in t for t in multi_texts)
+
+    # Target path fails resolution (NUL byte or OSError like symlink loop) -> fail-closed warning.
+    bad_target_texts = _texts(
+        approval_content(
+            palette,
+            "write",
+            {"path": "bad\x00path", "content": "hi"},
+            ws,
+            path_args=("path",),
+        )
+    )
+    assert any(
+        "Could not verify whether target path is inside the workspace:" in t
+        for t in bad_target_texts
+    )
+
+    real_resolve = Path.resolve
+
+    def target_oserror_resolve(self: Path, strict: bool = False) -> Path:
+        if self.name == "eloop.txt":
+            raise OSError("symlink loop")
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", target_oserror_resolve)
+    eloop_texts = _texts(
+        approval_content(
+            palette,
+            "read",
+            {"path": "eloop.txt"},
+            ws,
+            path_args=("path",),
+        )
+    )
+    assert any(
+        "Could not verify whether target path is inside the workspace:" in t
+        for t in eloop_texts
+    )
+
+    # Workspace resolve() raises OSError (unmounted volume / revoked parent perm).
+    def broken_resolve(self: Path, strict: bool = False) -> Path:
+        if self == ws or str(self).startswith(str(ws)):
+            raise OSError("workspace unavailable")
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", broken_resolve)
+
+    for tool_name, tool_args in (
+        ("read", {"path": "notes.txt"}),
+        ("write", {"path": "notes.txt", "content": "hello"}),
+        ("edit", {"path": "notes.txt", "oldString": "a", "newString": "b"}),
+        ("glob", {"path": ".", "pattern": "*.py"}),
+        ("grep", {"path": ".", "pattern": "foo"}),
+    ):
+        texts = _texts(
+            approval_content(
+                palette, tool_name, tool_args, ws, path_args=("path",)
+            )
+        )
+        assert any(
+            "Could not verify whether target path is inside the workspace:" in t
+            for t in texts
+        ), f"expected unverified warning for {tool_name}"
+
+    # Non-path tools (e.g. shell) should also build cleanly without bogus path warnings.
+    shell_texts = _texts(
+        approval_content(palette, "shell", {"command": "ls"}, ws)
+    )
+    assert any("sandboxed shell" in t for t in shell_texts)
+    assert not any("Could not verify" in t for t in shell_texts)
+
+
+def test_approval_write_diff_handles_exists_oserror(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from on_desktop.ui.approval import approval_content
+    from on_desktop.ui.theme import build_palette
+
+    palette = build_palette("light")
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    target = (ws / "secret.txt").resolve()
+
+    real_exists = Path.exists
+
+    def broken_exists(self: Path, *, follow_symlinks: bool = True) -> bool:
+        if self == target:
+            raise PermissionError("permission denied")
+        return real_exists(self, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "exists", broken_exists)
+
+    texts = _texts(
+        approval_content(
+            palette,
+            "write",
+            {"path": "secret.txt", "content": "new content"},
+            ws,
+        )
+    )
+    assert any("The existing file could not be read" in t for t in texts)
+    assert any("CURRENT (UNREADABLE)" in t for t in texts)

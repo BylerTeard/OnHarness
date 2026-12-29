@@ -30,7 +30,13 @@ def _adapt_confirm(
     handler: (
         Callable[[views.ConfirmRequest], Awaitable[views.ConfirmDecision | bool | str]] | None
     ),
-) -> Callable[[str, dict[str, object], str, str, str, bool], Awaitable[bool | str]] | None:
+) -> (
+    Callable[
+        [str, dict[str, object], str, str, str, tuple[str, ...]],
+        Awaitable[bool | str],
+    ]
+    | None
+):
     """Adapt the typed public ``on_confirm`` handler to the internal bridge."""
     if handler is None:
         return None
@@ -41,6 +47,7 @@ def _adapt_confirm(
         reason: str,
         stage: str,
         rule_id: str,
+        path_args: tuple[str, ...] = (),
     ) -> bool | str:
         request = views.ConfirmRequest(
             tool_name=name,
@@ -48,6 +55,7 @@ def _adapt_confirm(
             reason=reason,
             stage=stage,
             rule_id=rule_id,
+            path_args=path_args,
         )
         return await handler(request)
 
@@ -251,7 +259,7 @@ class Session:
                         end_turn(cancelled, error)
 
             # Asked when a tool needs confirmation; awaited.
-            # request is views.ConfirmRequest(tool_name, args, reason, stage, rule_id).
+            # request is views.ConfirmRequest(tool_name, args, reason, stage, rule_id, path_args).
             # Return True/"allow_once" -> allow once; False/"deny"/other -> deny.
             async def on_confirm(request: views.ConfirmRequest) -> views.ConfirmDecision:
                 return await show_approval_dialog(request)

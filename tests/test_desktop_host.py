@@ -268,6 +268,52 @@ async def test_desktop_host_confirm_tool_serializes_with_ask_user(
             await host._shutdown()
 
 
+async def test_desktop_host_confirm_tool_resets_waiting_if_dialog_build_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    root = tmp_path / "desktop"
+
+    seen_path_args: list[object] = []
+
+    def broken_approval(_palette, **kwargs):
+        seen_path_args.append(kwargs.get("path_args"))
+        raise RuntimeError("dialog build failed")
+
+    monkeypatch.setattr("on_desktop.host.build_approval_dialog", broken_approval)
+    page = FakePage()
+
+    async with Engine() as engine:
+        host = DesktopHost(
+            page,  # type: ignore[arg-type]
+            engine,
+            DesktopConfig(),
+            root / "desktop.json",
+            fallback_workspace=ws,
+        )
+        try:
+            await host.mount()
+            await host._open_session(ws)
+            entry = host.active
+            assert entry is not None
+            previous_phase = entry.activity_phase
+            with pytest.raises(RuntimeError, match="dialog build failed"):
+                await host.confirm_tool(
+                    entry,
+                    "write",
+                    {"path": "a.txt"},
+                    path_args=("path",),
+                )
+            assert seen_path_args == [("path",)]
+            assert entry.activity_waiting is False
+            assert entry.activity_phase == previous_phase
+            assert page.popped == 0
+        finally:
+            await host._shutdown()
+
+
 def test_transcript_codec_round_trip_and_version_guard() -> None:
     from on_desktop.state.transcript import (
         AssistantItem,

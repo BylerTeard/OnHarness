@@ -565,7 +565,7 @@ async def test_authorize_tool_call_denies_when_sandbox_unavailable(
 
     prompts: list[str] = []
 
-    async def on_confirm_request(name, args, reason, stage, rule_id):
+    async def on_confirm_request(name, args, reason, stage, rule_id, path_args):
         prompts.append(name)
         return "allow_once"
 
@@ -613,7 +613,7 @@ async def test_authorize_tool_call_confirm_rule_prompts_once_only(
         def shell_rules(self):
             return default_shell_rules()
 
-    async def on_confirm_request(name, args, reason, stage, rule_id):
+    async def on_confirm_request(name, args, reason, stage, rule_id, path_args):
         prompts.append(rule_id)
         return "allow_once"
 
@@ -883,7 +883,7 @@ async def test_authorize_tool_call_rechecks_policy_after_lock_and_approval(
     release = asyncio.Event()
     prompts: list[str] = []
 
-    async def confirm_wait(name, args, reason, stage, rule_id):
+    async def confirm_wait(name, args, reason, stage, rule_id, path_args):
         prompts.append(args["command"])
         entered.set()
         await release.wait()
@@ -971,3 +971,71 @@ async def test_authorize_tool_call_rechecks_policy_after_lock_and_approval(
     release.set()
     res_c = await call_c
     assert res_c is not None and "sandbox disabled" in res_c
+
+
+async def test_confirm_request_carries_tool_path_args(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from on_core import views
+    from on_core._internal.guards.permissions import PermissionDecision
+    from on_core._internal.loop import tool_dispatch
+    from on_core.session import _adapt_confirm
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    outside = tmp_path / "outside.txt"
+    seen: list[views.ConfirmRequest] = []
+
+    class FakeSession:
+        def __init__(self) -> None:
+            self.workspace = ws.resolve()
+            self.approval_mode = ApprovalMode.BUILD
+            self.web_search_enabled = True
+            self.confirm_lock = asyncio.Lock()
+
+        def shell_rules(self):
+            return default_shell_rules()
+
+    async def on_confirm(request: views.ConfirmRequest) -> views.ConfirmDecision:
+        seen.append(request)
+        return "allow_once"
+
+    monkeypatch.setattr(
+        tool_dispatch,
+        "_decide_current_permission",
+        lambda *_args, **_kwargs: PermissionDecision(
+            ToolPermission.CONFIRM,
+            "confirm test",
+            "test.confirm",
+            stage="rule",
+        ),
+    )
+
+    bridge = make_session_bridge(on_confirm_request=_adapt_confirm(on_confirm))
+    assert (
+        await authorize_tool_call(
+            READ_TOOL,
+            "read",
+            {"path": str(outside)},
+            session=FakeSession(),
+            bridge=bridge,
+            approval_mode=ApprovalMode.BUILD,
+        )
+        is None
+    )
+    assert (
+        await authorize_tool_call(
+            SHELL_TOOL,
+            "shell",
+            {"command": "ls"},
+            session=FakeSession(),
+            bridge=bridge,
+            approval_mode=ApprovalMode.BUILD,
+        )
+        is None
+    )
+    assert [(req.tool_name, req.path_args) for req in seen] == [
+        ("read", ("path",)),
+        ("shell", ()),
+    ]

@@ -8,6 +8,7 @@ makes the actual change readable without prefixes or a unified-diff hunk format.
 from __future__ import annotations
 
 import difflib
+from collections.abc import Sequence
 from pathlib import Path
 
 import flet as ft
@@ -69,29 +70,66 @@ def _description(name: str, args: dict[str, object]) -> str:
     return f"Uses the {name} tool."
 
 
-def _resolve(value: object, workspace: Path) -> Path | None:
+def _resolve_workspace(workspace: Path) -> Path | None:
     try:
-        path = Path(str(value)).expanduser()
-        if not path.is_absolute():
-            path = workspace / path
-        return path.resolve()
-    except (OSError, ValueError):
+        return workspace.resolve()
+    except (OSError, RuntimeError, ValueError):
         return None
 
 
-def _outside_paths(name: str, args: dict[str, object], workspace: Path) -> list[Path]:
-    keys = ("path",) if name in ("read", "write", "edit", "glob", "grep") else ()
-    workspace = workspace.resolve()
-    outside: list[Path] = []
-    for key in keys:
-        value = args.get(key)
-        if not value:
+def _resolve(value: object, workspace: Path) -> Path | None:
+    try:
+        raw = str(value)
+        if "\x00" in raw:
+            return None
+        path = Path(raw).expanduser()
+        if not path.is_absolute():
+            path = workspace / path
+        return path.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _path_warnings(
+    args: dict[str, object],
+    workspace: Path,
+    path_args: Sequence[str],
+) -> list[str]:
+    values = [value for key in path_args if (value := args.get(key))]
+    if not values:
+        return []
+    resolved_workspace = _resolve_workspace(workspace)
+    warnings: list[str] = []
+    for value in values:
+        resolved_path = (
+            _resolve(value, resolved_workspace)
+            if resolved_workspace is not None
+            else None
+        )
+        if resolved_workspace is None or resolved_path is None:
+            warning = (
+                "Could not verify whether target path is inside the workspace: "
+                f"{format_workspace(str(value))}"
+            )
+        elif not resolved_path.is_relative_to(resolved_workspace):
+            warning = (
+                f"Targets a path outside the workspace: {format_workspace(resolved_path)}"
+            )
+        else:
             continue
-        path = _resolve(value, workspace)
-        if path is not None and not path.is_relative_to(workspace):
-            if path not in outside:
-                outside.append(path)
-    return outside
+        if warning not in warnings:
+            warnings.append(warning)
+    return warnings
+
+
+def _exists_or_unreadable(path: Path | None) -> bool:
+    """Return True when the target exists or cannot be stat'd."""
+    if path is None:
+        return False
+    try:
+        return path.exists()
+    except OSError:
+        return True
 
 
 def _normalize_newlines(text: str) -> str:
@@ -399,7 +437,7 @@ def _write_diff(
 ) -> tuple[ft.Control, list[ft.Control]]:
     path = args.get("path")
     target = _resolve(path, workspace) if path else None
-    exists = target is not None and target.exists()
+    exists = _exists_or_unreadable(target)
     existing = _read_text(target)
     content = str(args.get("content") or "")
     warnings: list[ft.Control] = []
@@ -496,17 +534,13 @@ def approval_content(
     name: str,
     args: dict[str, object],
     workspace: Path,
+    *,
+    path_args: Sequence[str] = (),
 ) -> ft.Control:
     sections: list[ft.Control] = [_header(palette, name, args)]
 
-    for path in _outside_paths(name, args, workspace):
-        sections.append(
-            _warning(
-                f"Targets a path outside the workspace: {format_workspace(path)}",
-                palette.yellow,
-                palette,
-            )
-        )
+    for warning in _path_warnings(args, workspace, path_args):
+        sections.append(_warning(warning, palette.yellow, palette))
     if name == "mcp_call":
         sections.append(
             _warning(
