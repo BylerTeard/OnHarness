@@ -1039,3 +1039,238 @@ async def test_confirm_request_carries_tool_path_args(
         ("read", ("path",)),
         ("shell", ()),
     ]
+
+
+def test_decide_permission_validates_every_path_arg_for_write_tools(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from on_core._internal.actions.tools._base import Tool, ToolCapability, ToolMode
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    ok_src = str(ws / "src.txt")
+    ok_dst = str(ws / "dst.txt")
+    outside_dst = str(tmp_path / "escape.txt")
+
+    async def noop(**_kwargs: object) -> str:
+        return "ok"
+
+    multi_write = Tool(
+        name="move_file",
+        description="Move a file inside workspace.",
+        parameters={"type": "object", "properties": {}},
+        func=noop,
+        capability=ToolCapability.WRITE,
+        modes=(ToolMode.SERIAL,),
+        path_args=("src", "dst"),
+    )
+
+    # All path_args valid and inside workspace -> ALLOW.
+    allowed = decide_permission(
+        multi_write,
+        {"src": ok_src, "dst": ok_dst},
+        workspace=ws,
+        mode=ApprovalMode.BUILD,
+    )
+    assert allowed.result is ToolPermission.ALLOW
+    assert allowed.rule_id == "default.write"
+
+    # Any missing, None, empty, non-string, relative, tilde, or NUL path -> DENY
+    # regardless of which path_args slot is invalid.
+    invalid_cases: list[tuple[str, dict[str, object]]] = [
+        ("dst", {"src": ok_src, "dst": "relative/escape.txt"}),
+        ("dst", {"src": ok_src, "dst": "../escape.txt"}),
+        ("dst", {"src": ok_src, "dst": "~/escape.txt"}),
+        ("dst", {"src": ok_src, "dst": None}),
+        ("dst", {"src": ok_src}),
+        ("dst", {"src": ok_src, "dst": ""}),
+        ("dst", {"src": ok_src, "dst": 123}),
+        ("dst", {"src": ok_src, "dst": [ok_dst]}),
+        ("dst", {"src": ok_src, "dst": f"{ok_dst}\x00"}),
+        ("src", {"src": "../escape.txt", "dst": ok_dst}),
+        ("src", {"src": None, "dst": ok_dst}),
+        ("src", {"dst": ok_dst}),
+    ]
+    for bad_arg, args in invalid_cases:
+        dec = decide_permission(
+            multi_write,
+            args,
+            workspace=ws,
+            mode=ApprovalMode.BUILD,
+        )
+        assert dec.result is ToolPermission.DENY, f"expected DENY for {args}"
+        assert dec.rule_id == "workspace.invalid_target"
+        assert dec.stage == "workspace_gate"
+        assert f"'{bad_arg}'" in dec.reason
+
+    # Valid absolute paths escaping workspace (direct, .., sibling prefix, first slot).
+    sibling_ws = tmp_path / "ws2"
+    sibling_ws.mkdir()
+    traversal_dst = str(ws / "sub" / ".." / ".." / "escape.txt")
+    for args in (
+        {"src": ok_src, "dst": outside_dst},
+        {"src": outside_dst, "dst": ok_dst},
+        {"src": ok_src, "dst": traversal_dst},
+        {"src": ok_src, "dst": str(sibling_ws / "file.txt")},
+    ):
+        outside_dec = decide_permission(
+            multi_write,
+            args,
+            workspace=ws,
+            mode=ApprovalMode.BUILD,
+        )
+        assert outside_dec.result is ToolPermission.DENY, f"expected outside DENY for {args}"
+        assert outside_dec.rule_id == "workspace.outside"
+        assert outside_dec.stage == "workspace_gate"
+
+    # workspace_is_resolved=True behaves identically.
+    resolved_ws = ws.resolve()
+    assert (
+        decide_permission(
+            multi_write,
+            {"src": str(resolved_ws / "a.txt"), "dst": str(resolved_ws / "b.txt")},
+            workspace=resolved_ws,
+            mode=ApprovalMode.BUILD,
+            workspace_is_resolved=True,
+        ).result
+        is ToolPermission.ALLOW
+    )
+    assert (
+        decide_permission(
+            multi_write,
+            {"src": str(resolved_ws / "a.txt"), "dst": "relative.txt"},
+            workspace=resolved_ws,
+            mode=ApprovalMode.BUILD,
+            workspace_is_resolved=True,
+        ).rule_id
+        == "workspace.invalid_target"
+    )
+
+    # Built-in WRITE_TOOL / EDIT_TOOL also fail closed on relative, missing, or NUL paths.
+    for builtin_tool in (WRITE_TOOL, EDIT_TOOL):
+        for bad_args in (
+            {"path": "relative.txt"},
+            {"path": f"{ok_src}\x00"},
+            {},
+        ):
+            dec = decide_permission(
+                builtin_tool,
+                bad_args,
+                workspace=ws,
+                mode=ApprovalMode.BUILD,
+            )
+            assert dec.result is ToolPermission.DENY
+            assert dec.rule_id == "workspace.invalid_target"
+            assert dec.stage == "workspace_gate"
+
+    # Symlink inside workspace targeting outside is caught as workspace.outside.
+    link_dst = ws / "escape_link"
+    try:
+        link_dst.symlink_to(tmp_path / "escape.txt")
+    except OSError:
+        link_dst = None
+    if link_dst is not None:
+        sym_dec = decide_permission(
+            multi_write,
+            {"src": ok_src, "dst": str(link_dst)},
+            workspace=ws,
+            mode=ApprovalMode.BUILD,
+        )
+        assert sym_dec.result is ToolPermission.DENY
+        assert sym_dec.rule_id == "workspace.outside"
+        assert sym_dec.stage == "workspace_gate"
+
+    # Resolution OSError / ValueError on target or workspace fails closed -> invalid_target.
+    real_resolve = Path.resolve
+
+    def fail_dst(self: Path, strict: bool = False) -> Path:
+        if self.name == "dst.txt":
+            raise OSError("symlink loop")
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", fail_dst)
+    dst_err = decide_permission(
+        multi_write,
+        {"src": ok_src, "dst": ok_dst},
+        workspace=ws,
+        mode=ApprovalMode.BUILD,
+    )
+    assert dst_err.result is ToolPermission.DENY
+    assert dst_err.rule_id == "workspace.invalid_target"
+    assert dst_err.stage == "workspace_gate"
+
+    def fail_ws(self: Path, strict: bool = False) -> Path:
+        if self == ws:
+            raise OSError("workspace unmounted")
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", fail_ws)
+    ws_err = decide_permission(
+        multi_write,
+        {"src": ok_src, "dst": ok_dst},
+        workspace=ws,
+        mode=ApprovalMode.BUILD,
+    )
+    assert ws_err.result is ToolPermission.DENY
+    assert ws_err.rule_id == "workspace.invalid_target"
+    assert ws_err.stage == "workspace_gate"
+
+
+async def test_authorize_tool_call_blocks_invalid_multi_path_write_without_prompting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from on_core._internal.actions.tools._base import Tool, ToolCapability, ToolMode
+    from on_core._internal.loop import tool_dispatch
+    from on_core._internal.primitives.sandbox import SandboxStatus
+
+    monkeypatch.setattr(
+        tool_dispatch,
+        "sandbox_status",
+        lambda: SandboxStatus(enabled=True, backend="seatbelt"),
+    )
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    async def noop(**_kwargs: object) -> str:
+        return "ok"
+
+    multi_write = Tool(
+        name="move_file",
+        description="Move a file inside workspace.",
+        parameters={"type": "object", "properties": {}},
+        func=noop,
+        capability=ToolCapability.WRITE,
+        modes=(ToolMode.SERIAL,),
+        path_args=("src", "dst"),
+    )
+
+    class FakeSession:
+        def __init__(self) -> None:
+            self.workspace = ws.resolve()
+            self.approval_mode = ApprovalMode.BUILD
+            self.web_search_enabled = True
+            self.confirm_lock = asyncio.Lock()
+
+        def shell_rules(self):
+            return default_shell_rules()
+
+    prompted = False
+
+    async def on_confirm(*_args: object) -> str:
+        nonlocal prompted
+        prompted = True
+        return "allow_once"
+
+    bridge = make_session_bridge(on_confirm_request=on_confirm)
+    err = await authorize_tool_call(
+        multi_write,
+        "move_file",
+        {"src": str(ws / "ok.txt"), "dst": "../escape.txt"},
+        session=FakeSession(),
+        bridge=bridge,
+        approval_mode=ApprovalMode.BUILD,
+    )
+    assert err == "Error: target path 'dst' is missing or invalid"
+    assert prompted is False

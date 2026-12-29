@@ -324,18 +324,41 @@ def default_shell_rules() -> tuple[ShellRule, ...]:
 # ---------------------------------------------------------------------------
 
 
-def _resolve_path(raw: str) -> Path:
-    return Path(raw).expanduser().resolve()
+def _resolve_absolute_path(raw: object) -> Path | None:
+    """Resolve one absolute path argument, returning ``None`` when invalid."""
+    if not isinstance(raw, str) or not raw or "\x00" in raw:
+        return None
+    try:
+        candidate = Path(raw)
+        if not candidate.is_absolute():
+            return None
+        return candidate.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
 
 
-def _tool_file_paths(tool, args: Mapping[str, object]) -> tuple[Path, ...]:
-    """Extract resolved absolute path arguments declared on ``tool.path_args``."""
+def _resolve_workspace_root(workspace: Path, *, resolved: bool) -> Path | None:
+    """Resolve the workspace root safely, returning ``None`` on OS/path error."""
+    if resolved:
+        return workspace
+    try:
+        return workspace.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _tool_file_paths(
+    tool,
+    args: Mapping[str, object],
+) -> tuple[tuple[Path, ...] | None, str | None]:
+    """Resolve every declared ``tool.path_args`` entry; return ``(None, bad_arg)`` on failure."""
     resolved: list[Path] = []
     for arg_name in tool.path_args:
-        raw = args.get(arg_name)
-        if isinstance(raw, str) and raw and Path(raw).is_absolute():
-            resolved.append(_resolve_path(raw))
-    return tuple(resolved)
+        path = _resolve_absolute_path(args.get(arg_name))
+        if path is None:
+            return None, arg_name
+        resolved.append(path)
+    return tuple(resolved), None
 
 
 def _match_shell_rule(
@@ -414,15 +437,22 @@ def decide_permission(
 
     # Step 5: file write tools are workspace-only.
     if tool.capability is ToolCapability.WRITE and tool.path_args:
-        file_paths = _tool_file_paths(tool, args)
-        if not file_paths:
+        file_paths, invalid_arg = _tool_file_paths(tool, args)
+        if file_paths is None:
             return PermissionDecision(
                 ToolPermission.DENY,
-                "target path is missing or invalid",
+                f"target path '{invalid_arg}' is missing or invalid",
                 "workspace.invalid_target",
                 stage="workspace_gate",
             )
-        workspace_root = workspace if workspace_is_resolved else workspace.resolve()
+        workspace_root = _resolve_workspace_root(workspace, resolved=workspace_is_resolved)
+        if workspace_root is None:
+            return PermissionDecision(
+                ToolPermission.DENY,
+                "workspace path is invalid or unavailable",
+                "workspace.invalid_target",
+                stage="workspace_gate",
+            )
         if not all(path.is_relative_to(workspace_root) for path in file_paths):
             return PermissionDecision(
                 ToolPermission.DENY,
