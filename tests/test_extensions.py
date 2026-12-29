@@ -774,3 +774,161 @@ async def test_mcp_connection_close_propagates_cancellation_and_handles_grace_ti
     assert owner2.done()
     assert teardown_cancelled.is_set()
     assert conn2._session is None
+
+
+async def test_mcp_connection_marks_dead_and_reconnects_on_transport_crash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import asynccontextmanager
+
+    import httpx2
+    from mcp import types as mcp_types
+    from mcp.shared import exceptions as mcp_exceptions
+
+    from on_core._internal.actions import mcp as mcp_mod
+
+    closed_exc_cls = getattr(mcp_exceptions, "ConnectionClosedError", mcp_exceptions.MCPError)
+    closed_code = getattr(mcp_types, "CONNECTION_CLOSED", -32000)
+
+    def make_closed_err(message: str = "Connection closed") -> Exception:
+        return closed_exc_cls(code=closed_code, message=message)
+
+    assert mcp_mod._is_disconnect_error(
+        ExceptionGroup("transport", [httpx2.ConnectError("reset")])
+    )
+
+    connect_count = 0
+    closed_count = 0
+    call_behavior: list[object] = [
+        make_closed_err("Connection closed"),
+        mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text="recovered")],
+            isError=False,
+        ),
+    ]
+
+    @asynccontextmanager
+    async def fake_stdio_client(_params, errlog=None):
+        nonlocal connect_count, closed_count
+        connect_count += 1
+        try:
+            yield (object(), object())
+        finally:
+            closed_count += 1
+
+    class FakeSession:
+        def __init__(self, _read, _write) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return False
+
+        async def initialize(self) -> None:
+            pass
+
+        async def list_tools(self, *, params=None):
+            return type("Resp", (), {"tools": [], "next_cursor": None})()
+
+        async def call_tool(self, _tool_name: str, arguments=None):
+            action = call_behavior.pop(0)
+            if isinstance(action, Exception):
+                raise action
+            return action
+
+    monkeypatch.setattr(mcp_mod, "stdio_client", fake_stdio_client)
+    monkeypatch.setattr(mcp_mod, "ClientSession", FakeSession)
+
+    cfg = parse_mcp_server_spec(
+        {
+            "name": "crasher",
+            "transport": "stdio",
+            "command": "npx",
+            "enabled": True,
+        }
+    )
+    conn = mcp_mod._ServerConnection(cfg)
+    try:
+        # 1. Crash mid-call while _owner_task is still parked at _stop.wait():
+        # closes old connection, reconnects once, and succeeds on retry.
+        await conn.connect()
+        assert conn.state == "connected"
+        assert connect_count == 1
+        result = await conn.call_tool("ping", {})
+        assert result == "recovered"
+        assert connect_count == 2
+        assert closed_count == 1
+        assert conn.state == "connected"
+
+        # 2. Ordinary non-disconnect tool error does NOT trigger reconnect.
+        call_behavior.append(ValueError("bad argument"))
+        err_result = await conn.call_tool("ping", {})
+        assert "ValueError: bad argument" in err_result
+        assert connect_count == 2
+        assert conn.state == "connected"
+
+        # 3. Repeated crashes leave state='error' (never stuck at 'connected')
+        # and close the dead owner task cleanly.
+        call_behavior.extend([make_closed_err("crash 1"), make_closed_err("crash 2")])
+        crash_result = await conn.call_tool("ping", {})
+        assert "crash 2" in crash_result
+        assert conn.state == "error"
+        assert conn._is_alive() is False
+        assert conn._owner_task is None
+        assert connect_count == 3
+        assert closed_count == 3
+
+        # 4. Subsequent call after state='error' reconnects cleanly once server recovers.
+        call_behavior.append(
+            mcp_types.CallToolResult(
+                content=[mcp_types.TextContent(type="text", text="back-up")],
+                isError=False,
+            )
+        )
+        back_result = await conn.call_tool("ping", {})
+        assert back_result == "back-up"
+        assert conn.state == "connected"
+        assert connect_count == 4
+
+        # 5. Two parallel calls crashing on the same dead session only reconnect once
+        # and the second caller does not clobber the freshly reconnected session.
+        both_in = asyncio.Event()
+        parallel_entered = 0
+        old_session = conn._session
+        assert old_session is not None
+        orig_call_tool = FakeSession.call_tool
+
+        async def barrier_call_tool(self_sess, tool_name: str, arguments=None):
+            nonlocal parallel_entered
+            if self_sess is old_session:
+                parallel_entered += 1
+                if parallel_entered == 2:
+                    both_in.set()
+                await both_in.wait()
+                raise make_closed_err("parallel crash")
+            return await orig_call_tool(self_sess, tool_name, arguments=arguments)
+
+        monkeypatch.setattr(FakeSession, "call_tool", barrier_call_tool)
+        call_behavior.extend(
+            [
+                mcp_types.CallToolResult(
+                    content=[mcp_types.TextContent(type="text", text="p1")],
+                    isError=False,
+                ),
+                mcp_types.CallToolResult(
+                    content=[mcp_types.TextContent(type="text", text="p2")],
+                    isError=False,
+                ),
+            ]
+        )
+        r1, r2 = await asyncio.gather(
+            conn.call_tool("ping", {}),
+            conn.call_tool("ping", {}),
+        )
+        assert sorted([r1, r2]) == ["p1", "p2"]
+        assert connect_count == 5
+        assert conn.state == "connected"
+    finally:
+        await conn.close()

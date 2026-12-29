@@ -12,12 +12,14 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import IO, Literal, cast
 
+import anyio
 import httpx2
 from mcp import ClientSession, StdioServerParameters
 from mcp import types as mcp_types
 from mcp.client.sse import sse_client
 from mcp.client.stdio import DEFAULT_INHERITED_ENV_VARS, stdio_client
 from mcp.client.streamable_http import streamable_http_client
+from mcp.shared import exceptions as mcp_exceptions
 
 from ..primitives.persistence import write_json
 from ..primitives.shell_env import shell_environment
@@ -479,6 +481,35 @@ def _build_stdio_env(
     return dict(merged.values())
 
 
+_MCP_DISCONNECT_TYPES: tuple[type[BaseException], ...] = tuple(
+    cls
+    for name in ("ConnectionClosedError", "SessionNotFoundError")
+    if isinstance((cls := getattr(mcp_exceptions, name, None)), type)
+)
+_DISCONNECT_ERRORS: tuple[type[BaseException], ...] = (
+    *_MCP_DISCONNECT_TYPES,
+    anyio.ClosedResourceError,
+    anyio.BrokenResourceError,
+    anyio.EndOfStream,
+    ConnectionError,
+    httpx2.TransportError,
+)
+_CONNECTION_CLOSED_CODE = getattr(mcp_types, "CONNECTION_CLOSED", -32000)
+
+
+def _is_disconnect_error(exc: BaseException) -> bool:
+    """Return True when ``exc`` indicates a dead or dropped MCP transport."""
+    if isinstance(exc, _DISCONNECT_ERRORS):
+        return True
+    if isinstance(exc, mcp_exceptions.MCPError):
+        err = getattr(exc, "error", None)
+        if getattr(err, "code", None) == _CONNECTION_CLOSED_CODE:
+            return True
+    if isinstance(exc, BaseExceptionGroup):
+        return any(_is_disconnect_error(sub) for sub in exc.exceptions)
+    return False
+
+
 async def _cancel_task(task: asyncio.Task[None]) -> None:
     """Cancel ``task`` and await teardown, re-raising if the caller was cancelled."""
     if task.done():
@@ -636,6 +667,15 @@ class _ServerConnection:
         finally:
             self._session = None
 
+    async def _mark_disconnected(self, session: ClientSession, exc: Exception) -> None:
+        """Close and mark ``session`` dead unless another caller already reconnected."""
+        async with self._reconnect_lock:
+            if self._session is not session:
+                return
+            self.state = "error"
+            self.error = f"{type(exc).__name__}: {exc}"
+            await self.close()
+
     async def call_tool(self, tool_name: str, arguments: dict[str, object]) -> str:
         if not self._is_alive() and not await self.reconnect():
             reason = self.error or self.state
@@ -655,10 +695,12 @@ class _ServerConnection:
                     f"timed out after {self.config.timeout_s:g}s"
                 )
             except Exception as exc:  # noqa: BLE001 - return error text to model
-                dropped = self._owner_task is not None and self._owner_task.done()
+                dropped = (
+                    (self._owner_task is not None and self._owner_task.done())
+                    or _is_disconnect_error(exc)
+                )
                 if dropped:
-                    self.state = "error"
-                    self.error = f"{type(exc).__name__}: {exc}"
+                    await self._mark_disconnected(session, exc)
                     if attempt == 0 and await self.reconnect():
                         continue
                 return (
