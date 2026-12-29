@@ -373,6 +373,56 @@ async def test_desktop_host_pick_workspace_confirms_before_activating(
             await host._shutdown()
 
 
+async def test_desktop_host_loads_user_skills_without_active_project(
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "data"
+    skills_dir = data_dir / "skills" / "demo-skill"
+    skills_dir.mkdir(parents=True)
+    (skills_dir / "SKILL.md").write_text(
+        "---\nname: demo-skill\ndescription: User skill visible without a project\n---\n\nBody.\n",
+        encoding="utf-8",
+    )
+    fallback_ws = tmp_path / "fallback"
+    fallback_ws.mkdir()
+
+    async with Engine(data_dir=data_dir) as engine:
+        host = DesktopHost(
+            FakePage(),  # type: ignore[arg-type]
+            engine,
+            DesktopConfig(),
+            data_dir / "desktop.json",
+            fallback_workspace=fallback_ws,
+        )
+        try:
+            await host.mount()
+            assert host.snapshot is not None
+            assert [s.name for s in host.snapshot.skills] == ["demo-skill"]
+            assert host.snapshot.skills[0].scope == "user"
+
+            # Refreshing skills without an active project pushes newly added user skills.
+            pushed: list[Any] = []
+            host.bind_ui(
+                set_ui=lambda fn: pushed.append(fn(host.snapshot)),
+                set_transcript=lambda _fn: None,
+                set_desktop=lambda _fn: None,
+                set_core=lambda _fn: None,
+                set_seed=lambda _fn: None,
+            )
+            second = data_dir / "skills" / "second-skill"
+            second.mkdir(parents=True)
+            (second / "SKILL.md").write_text(
+                "---\nname: second-skill\ndescription: Second user skill\n---\n\nBody.\n",
+                encoding="utf-8",
+            )
+            msg, is_error = host.refresh_skills()
+            assert not is_error
+            assert msg == "Refreshed"
+            assert [s.name for s in pushed[-1].skills] == ["demo-skill", "second-skill"]
+        finally:
+            await host._shutdown()
+
+
 def test_transcript_codec_round_trip_and_version_guard() -> None:
     from on_desktop.state.transcript import (
         AssistantItem,

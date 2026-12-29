@@ -503,6 +503,7 @@ class DesktopHost:
             "sessions": tuple(tabs),
             "memories": memories,
             "memory_projects": memory_projects,
+            "skills": self.engine.skills(workspace),
             "user_skills_path": format_workspace(self.engine.skills_dir),
             "config_dir": format_workspace(self.engine.config_dir),
             "sessions_busy": self._any_session_busy(),
@@ -533,7 +534,6 @@ class DesktopHost:
                     default_conn.default_context_window if default_conn is not None else 300_000
                 ),
                 title="OnHarness" if not projects else "New conversation",
-                skills=(),
             )
         return UiState(
             **shared,
@@ -560,7 +560,6 @@ class DesktopHost:
             usage=(entry.session.context_usage() if entry.title is not None else None),
             activity=self._activity_snapshot(entry),
             title=entry.title or "New conversation",
-            skills=self.engine.skills(workspace),
         )
 
     def _on_engine_change(self, domain: str) -> None:
