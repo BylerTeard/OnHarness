@@ -164,14 +164,14 @@ _RIGHT_BOUNDARY = r"(?=$|[\s;|&)'\"`])"
 
 
 def _escape_wildcard_token(token: str) -> tuple[str, bool, bool]:
-    """Convert one wildcard token (``*`` -> ``\\S*``, ``\\*`` -> literal ``*``)."""
+    """Convert one wildcard token (``*`` -> ``\\S*``, ``\\*`` -> ``*``, ``\\\\`` -> ``\\``)."""
     out: list[str] = []
     i = 0
     starts_wild = False
     ends_wild = False
     while i < len(token):
-        if token[i] == "\\" and i + 1 < len(token) and token[i + 1] == "*":
-            out.append(r"\*")
+        if token[i] == "\\" and i + 1 < len(token) and token[i + 1] in ("\\", "*"):
+            out.append(re.escape(token[i + 1]))
             ends_wild = False
             i += 2
         elif token[i] == "*":

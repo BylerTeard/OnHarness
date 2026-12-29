@@ -1274,3 +1274,34 @@ async def test_authorize_tool_call_blocks_invalid_multi_path_write_without_promp
     )
     assert err == "Error: target path 'dst' is missing or invalid"
     assert prompted is False
+
+
+def test_wildcard_token_handles_escaped_backslash_before_star() -> None:
+    # \\* = literal backslash followed by wildcard.
+    rules_bs_wild = compile_shell_rules({"deny": [r"foo\\*"]})
+    assert rules_bs_wild[0].matches(r"echo foo\bar")
+    assert rules_bs_wild[0].matches("echo foo\\")
+    assert rules_bs_wild[0].matches(r"echo foo\*")
+    assert not rules_bs_wild[0].matches("echo foobar")
+
+    # \* = literal asterisk (not wildcard).
+    rules_lit_star = compile_shell_rules({"deny": [r"foo\*"]})
+    assert rules_lit_star[0].matches("echo foo*")
+    assert not rules_lit_star[0].matches("echo foobar")
+    assert not rules_lit_star[0].matches(r"echo foo\bar")
+
+    # \\\* = literal backslash + literal asterisk.
+    rules_bs_lit_star = compile_shell_rules({"deny": [r"foo\\\*"]})
+    assert rules_bs_lit_star[0].matches(r"echo foo\*")
+    assert not rules_bs_lit_star[0].matches(r"echo foo\bar")
+    assert not rules_bs_lit_star[0].matches(r"echo foo\*extra")
+
+    # \\\\* = two literal backslashes + wildcard.
+    rules_two_bs_wild = compile_shell_rules({"deny": [r"foo\\\\*"]})
+    assert rules_two_bs_wild[0].matches(r"echo foo\\bar")
+    assert not rules_two_bs_wild[0].matches(r"echo foo\bar")
+
+    # Unescaped Windows path backslashes (not followed by \ or *) stay literal.
+    rules_win_path = compile_shell_rules({"confirm": [r"rmdir /s C:\tmp\x"]})
+    assert rules_win_path[0].matches(r"rmdir /s C:\tmp\x")
+    assert not rules_win_path[0].matches("rmdir /s C:/tmp/x")
