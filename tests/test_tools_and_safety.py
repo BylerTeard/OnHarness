@@ -92,7 +92,28 @@ async def test_file_tools_round_trip_and_preserve_crlf(tmp_path: Path) -> None:
         await session.close()
 
 
-async def test_shell_executor_runs_command_and_times_out(tmp_path: Path) -> None:
+def _allow_executor_without_host_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
+    """In unit tests for _executor behavior, bypass wrapping only if host has no sandbox."""
+    from on_core._internal.actions.tools.shell import _executor
+    from on_core._internal.primitives import sandbox as _sandbox
+
+    if _sandbox.sandbox_status().enabled:
+        return
+    if sys.platform == "win32":
+        comspec = os.environ.get("COMSPEC") or r"C:\Windows\System32\cmd.exe"
+        monkeypatch.setattr(
+            _executor,
+            "wrap_windows_shell",
+            lambda cmd, _cwd, _roots: ((comspec, "/d", "/s", "/c", cmd), {}),
+        )
+    else:
+        monkeypatch.setattr(_executor, "wrap_command", lambda argv, _roots: tuple(argv))
+
+
+async def test_shell_executor_runs_command_and_times_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _allow_executor_without_host_sandbox(monkeypatch)
     res = await run_local_shell("echo hello-harness", tmp_path, timeout_s=5)
     assert "hello-harness" in res.output
     assert res.exit_code == 0
@@ -121,9 +142,13 @@ async def test_shell_executor_spawns_with_devnull_stdin(
         return _executor.ShellResult(output="ok", exit_code=0)
 
     monkeypatch.setattr(_executor, "shell_environment", fake_env)
-    monkeypatch.setattr(_executor, "wrap_windows_shell", lambda *_args: None)
+    monkeypatch.setattr(_executor, "wrap_command", lambda argv, _roots: tuple(argv))
+    monkeypatch.setattr(
+        _executor,
+        "wrap_windows_shell",
+        lambda cmd, _cwd, _roots: (("cmd.exe", "/d", "/s", "/c", cmd), {}),
+    )
     monkeypatch.setattr(_executor.asyncio, "create_subprocess_exec", fake_spawn)
-    monkeypatch.setattr(_executor.asyncio, "create_subprocess_shell", fake_spawn)
     monkeypatch.setattr(_executor, "_wait_for_process", fake_wait)
 
     result = await _executor.run_local_shell("echo hi", tmp_path, timeout_s=5)
@@ -135,7 +160,10 @@ async def test_shell_executor_spawns_with_devnull_stdin(
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX pipe stdin semantics")
-async def test_shell_executor_stdin_does_not_inherit_harness_fd0(tmp_path: Path) -> None:
+async def test_shell_executor_stdin_does_not_inherit_harness_fd0(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _allow_executor_without_host_sandbox(monkeypatch)
     # Point the harness's fd 0 at an open pipe (writer stays open). A child
     # that inherits fd 0 blocks in read(2); stdin=DEVNULL gets immediate EOF.
     read_fd, write_fd = os.pipe()

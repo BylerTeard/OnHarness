@@ -509,16 +509,16 @@ async def run_local_shell(
     spill_path: Path | None = None,
     writable_roots: Sequence[Path] | None = None,
 ) -> ShellResult:
-    """Run one command in the local shell (always sandboxed when available).
+    """Run one command in the local shell inside the active OS sandbox.
 
     ``writable_roots`` defaults to ``(cwd,)``; callers pass the session
-    workspace so a custom ``workdir`` cannot widen sandbox writes.
+    workspace so a custom ``workdir`` cannot widen sandbox writes. Raises
+    ``RuntimeError`` (fail closed) whenever the OS sandbox is unavailable.
 
-    - **Windows**: wrapped with MXC (``wxc-exec.exe --config-env``) when
-      available, otherwise runs via COMSPEC.
+    - **Windows**: wrapped with MXC (``wxc-exec.exe --config-env``).
     - **POSIX**: runs non-interactive ``bash -c`` via ``_shell_argv()``,
       wrapped with macOS Seatbelt (``sandbox-exec``) or Linux Bubblewrap
-      (``bwrap``) when available.
+      (``bwrap``).
     """
     # start_new_session makes the shell a session leader, so timeout/Stop
     # can kill the whole process group; on Windows, _kill_process_group
@@ -540,13 +540,9 @@ async def run_local_shell(
 
     # --- Windows shell execution (MXC ProcessContainer sandbox) ---
     if sys.platform == "win32":
-        wrapped = wrap_windows_shell(command, cwd, roots)
-        if wrapped is not None:
-            argv, extra_env = wrapped
-            kwargs["env"] = {**env, **extra_env}
-            proc = await asyncio.create_subprocess_exec(*argv, **kwargs)
-        else:
-            proc = await asyncio.create_subprocess_shell(command, **kwargs)
+        argv, extra_env = wrap_windows_shell(command, cwd, roots)
+        kwargs["env"] = {**env, **extra_env}
+        proc = await asyncio.create_subprocess_exec(*argv, **kwargs)
     # --- POSIX shell execution (macOS Seatbelt / Linux bwrap sandbox) ---
     else:
         argv = wrap_command(_shell_argv(command, env), roots)

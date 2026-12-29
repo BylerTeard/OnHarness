@@ -40,8 +40,10 @@ def test_sandbox_unsupported_os_and_warning(monkeypatch: pytest.MonkeyPatch) -> 
     assert unsupported_status.installable is False
     assert "FreeBSD" in unsupported_status.reason
     assert "plan mode" in _sandbox.sandbox_warning(unsupported_status).lower()
-    assert _sandbox.wrap_command(("/bin/echo", "hi"), ("/tmp",)) == ("/bin/echo", "hi")
-    assert _sandbox.wrap_windows_shell("echo hi", "C:\\ws", ("C:\\ws",)) is None
+    with pytest.raises(RuntimeError, match="unavailable"):
+        _sandbox.wrap_command(("/bin/echo", "hi"), ("/tmp",))
+    with pytest.raises(RuntimeError, match="unavailable"):
+        _sandbox.wrap_windows_shell("echo hi", "C:\\ws", ("C:\\ws",))
 
 
 # ===========================================================================
@@ -99,7 +101,8 @@ def test_macos_sandbox_falls_back_when_probe_fails(monkeypatch: pytest.MonkeyPat
     status = _sandbox.sandbox_status()
     assert status.enabled is False
     assert "unavailable" in status.reason
-    assert _sandbox.wrap_command(("/bin/echo", "ok"), ("/tmp",)) == ("/bin/echo", "ok")
+    with pytest.raises(RuntimeError, match="unavailable"):
+        _sandbox.wrap_command(("/bin/echo", "ok"), ("/tmp",))
 
 
 # ===========================================================================
@@ -197,7 +200,8 @@ def test_linux_bwrap_probe_failure_reasons(monkeypatch: pytest.MonkeyPatch) -> N
     st_err = _sandbox.sandbox_status()
     assert st_err.enabled is False
     assert "unavailable" in st_err.reason
-    assert _sandbox.wrap_command(("/bin/echo", "ok"), ("/tmp",)) == ("/bin/echo", "ok")
+    with pytest.raises(RuntimeError, match="unavailable"):
+        _sandbox.wrap_command(("/bin/echo", "ok"), ("/tmp",))
 
 
 # ===========================================================================
@@ -333,6 +337,46 @@ def test_windows_mxc_probe_failure_reasons(monkeypatch: pytest.MonkeyPatch) -> N
     assert st_api.installable is False
     assert "ProcessContainer" in st_api.reason
 
+    # 4. Issue #70: empty, malformed, non-dict, or incomplete probe JSON fails closed.
+    for bad_stdout, expected_reason in (
+        ("", "empty"),
+        ("   \n\t ", "empty"),
+        ("{not-json", "invalid JSON"),
+        ('{"probes": {"baseContainerApiPresent": true', "invalid JSON"),
+        ("[]", "non-object"),
+        ("null", "non-object"),
+        ('"ok"', "non-object"),
+        ("42", "non-object"),
+        ("{}", "ProcessContainer"),
+        (json.dumps({"probes": {}}), "ProcessContainer"),
+        (json.dumps({"probes": None}), "ProcessContainer"),
+        (json.dumps({"probes": ["baseContainerApiPresent"]}), "ProcessContainer"),
+        (json.dumps({"probes": {"baseContainerApiPresent": None}}), "ProcessContainer"),
+        (json.dumps({"probes": {"baseContainerApiPresent": 1}}), "ProcessContainer"),
+        (json.dumps({"probes": {"baseContainerApiPresent": "true"}}), "ProcessContainer"),
+        (
+            json.dumps(
+                {"needsDaclAugmentation": True, "probes": {"baseContainerApiPresent": True}}
+            ),
+            "DACL",
+        ),
+    ):
+        _sandbox.clear_sandbox_cache()
+        monkeypatch.setattr(
+            _sandbox_windows.subprocess,
+            "run",
+            lambda argv, _out=bad_stdout, **kw: subprocess.CompletedProcess(
+                argv,
+                returncode=0,
+                stdout=_out,
+                stderr="",
+            ),
+        )
+        st_bad = _sandbox.sandbox_status()
+        assert st_bad.enabled is False, bad_stdout
+        assert st_bad.installable is False, bad_stdout
+        assert expected_reason in st_bad.reason, (bad_stdout, st_bad.reason)
+
 
 def test_windows_resolve_wxc_exec_precedence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -370,7 +414,7 @@ def test_windows_resolve_wxc_exec_precedence(
     assert _sandbox_windows.resolve_wxc_exec() == r"C:\path\wxc-exec.exe"
 
 
-async def test_run_local_shell_windows_dispatches_to_mxc_or_shell(
+async def test_run_local_shell_windows_dispatches_to_mxc_and_fails_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from on_core._internal.actions.tools.shell import _executor as _exec
@@ -413,12 +457,118 @@ async def test_run_local_shell_windows_dispatches_to_mxc_or_shell(
     assert calls[-1][1] == (r"C:\wxc-exec.exe", "--config-env")
     assert calls[-1][2]["MXC_CONFIG_BASE64"] == "abc"
 
-    monkeypatch.setattr(_exec, "wrap_windows_shell", lambda cmd, cwd, roots: None)
-    res_off = await _exec.run_local_shell("echo hi", ws, 5.0)
-    assert res_off.output == "ok"
-    assert calls[-1][0] == "shell"
-    assert calls[-1][1] == "echo hi"
-    assert "MXC_CONFIG_BASE64" not in calls[-1][2]
+    # Issue #127: when sandbox is unavailable, Windows run_local_shell fails closed
+    # without spawning create_subprocess_shell.
+    calls.clear()
+    monkeypatch.setattr(_exec, "wrap_windows_shell", _sandbox.wrap_windows_shell)
+    monkeypatch.setattr(
+        _sandbox,
+        "_cached_probe",
+        (_sandbox.SandboxStatus(enabled=False, reason="mxc missing"), None),
+    )
+    with pytest.raises(RuntimeError, match="mxc missing"):
+        await _exec.run_local_shell("echo hi", ws, 5.0)
+    assert calls == []
+
+    # Issue #127: POSIX run_local_shell also fails closed when sandbox is unavailable.
+    monkeypatch.setattr(_exec.sys, "platform", "linux")
+    monkeypatch.setattr(_exec, "_shell_argv", lambda cmd, _env: ("/bin/bash", "-c", cmd))
+    with pytest.raises(RuntimeError, match="mxc missing"):
+        await _exec.run_local_shell("echo hi", ws, 5.0)
+    assert calls == []
+
+    # Wrong or unknown backend for platform also fails closed.
+    for bad_backend in ("mxc", "none", "unknown"):
+        monkeypatch.setattr(
+            _sandbox,
+            "_cached_probe",
+            (_sandbox.SandboxStatus(enabled=True, backend=bad_backend), "/fake/exe"),
+        )
+        with pytest.raises(RuntimeError, match="unsupported"):
+            _sandbox.wrap_command(("/bin/echo", "hi"), (ws,))
+    for bad_backend in ("seatbelt", "bwrap", "none", "unknown"):
+        monkeypatch.setattr(
+            _sandbox,
+            "_cached_probe",
+            (_sandbox.SandboxStatus(enabled=True, backend=bad_backend), "/fake/exe"),
+        )
+        with pytest.raises(RuntimeError, match="unsupported"):
+            _sandbox.wrap_windows_shell("echo hi", r"C:\ws", (r"C:\ws",))
+
+
+async def test_shell_tool_and_background_task_fail_closed_without_side_effects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #127: serial, parallel, and deferred background shell never run unsandboxed."""
+    import asyncio
+
+    from on_core._internal.actions.tools.shell.shell import SHELL_TOOL, run_shell
+    from on_core._internal.loop.tool_dispatch import call_tool_function
+    from on_core._internal.primitives.tasks import TaskRegistry
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    marker = ws / "ran_unsandboxed.txt"
+    done = asyncio.Event()
+    completed_ids: list[str] = []
+
+    def on_complete(result) -> None:
+        completed_ids.append(result.id)
+        done.set()
+
+    tasks = TaskRegistry(max_running=4, on_complete=on_complete)
+
+    class FakeView:
+        def __init__(self) -> None:
+            self.workspace = ws
+            self.outputs_dir = tmp_path / "outputs"
+            self.tasks = tasks
+
+    view = FakeView()
+    tools = {"shell": SHELL_TOOL}
+    cmd = f'python -c "open({str(marker)!r}, \'w\').write(\'bad\')"'
+
+    # 1. Serial & parallel calls through call_tool_function return clean Error text
+    # and never execute the command when sandbox is unavailable.
+    monkeypatch.setattr(
+        _sandbox,
+        "_cached_probe",
+        (_sandbox.SandboxStatus(enabled=False, reason="sandbox lost"), None),
+    )
+    for mode in ("serial", "parallel"):
+        out = await call_tool_function(
+            tools,
+            "shell",
+            {"command": cmd, "mode": mode},
+            view=view,  # type: ignore[arg-type]
+            call_id=f"c-{mode}",
+            outputs_dir=view.outputs_dir,
+        )
+        assert out.startswith("Error: RuntimeError:"), out
+        assert "sandbox lost" in out
+        assert not marker.exists()
+
+    # 2. Deferred background task TOCTOU: sandbox is enabled at admission time,
+    # then drops before the scheduled task runs -> fails closed without side effects.
+    monkeypatch.setattr(
+        _sandbox,
+        "_cached_probe",
+        (_sandbox.SandboxStatus(enabled=True, backend="seatbelt"), "/usr/bin/sandbox-exec"),
+    )
+    started = await run_shell(cmd, mode="background", view=view)  # type: ignore[arg-type]
+    assert "Started background task t1" in started
+    monkeypatch.setattr(
+        _sandbox,
+        "_cached_probe",
+        (_sandbox.SandboxStatus(enabled=False, reason="sandbox dropped"), None),
+    )
+    await asyncio.wait_for(done.wait(), timeout=5.0)
+    assert completed_ids == ["t1"]
+    result = tasks.query("t1")
+    assert result is not None
+    assert result.status == "failed"
+    assert "sandbox dropped" in result.output
+    assert not marker.exists()
 
 
 def test_fetch_mxc_extracts_only_target_arch_binary(tmp_path: Path) -> None:

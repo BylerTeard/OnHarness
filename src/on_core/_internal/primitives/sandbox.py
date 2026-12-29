@@ -140,30 +140,36 @@ def sandbox_warning(status: SandboxStatus | None = None) -> str:
 
 
 # ---------------------------------------------------------------------------
-# POSIX command wrapping (macOS Seatbelt / Linux Bubblewrap)
+# Fail-closed backend guard and command wrapping
 # ---------------------------------------------------------------------------
+
+
+def _require_enabled_backend(
+    expected_backends: tuple[str, ...],
+) -> tuple[SandboxStatus, str]:
+    """Return ``(status, exe)`` for an enabled backend, or fail closed."""
+    status, exe = _current_probe()
+    if not status.enabled:
+        detail = status.reason or "unavailable on this host"
+        raise RuntimeError(f"shell sandbox is unavailable: {detail}")
+    if status.backend not in expected_backends:
+        raise RuntimeError(
+            f"shell sandbox backend '{status.backend}' is unsupported for this command"
+        )
+    if not exe:
+        raise RuntimeError("shell sandbox is marked enabled but has no executable")
+    return status, exe
 
 
 def wrap_command(
     argv: Sequence[str],
     writable_dirs: Sequence[Path | str],
 ) -> tuple[str, ...]:
-    """Wrap POSIX ``argv`` with the active sandbox, or return unchanged when unavailable."""
-    status, exe = _current_probe()
-    if not status.enabled:
-        return tuple(argv)
-    if not exe:
-        raise RuntimeError("shell sandbox is marked enabled but has no executable")
+    """Wrap POSIX ``argv`` with the active sandbox; fail closed when unavailable."""
+    status, exe = _require_enabled_backend(("seatbelt", "bwrap"))
     if status.backend == "seatbelt":
         return _macos.wrap_seatbelt(exe, argv, writable_dirs)
-    if status.backend == "bwrap":
-        return _linux.wrap_bwrap(exe, argv, writable_dirs)
-    return tuple(argv)
-
-
-# ---------------------------------------------------------------------------
-# Windows command wrapping (cmd command -> wxc-exec.exe --config-env + env)
-# ---------------------------------------------------------------------------
+    return _linux.wrap_bwrap(exe, argv, writable_dirs)
 
 
 def wrap_windows_shell(
@@ -172,13 +178,9 @@ def wrap_windows_shell(
     writable_dirs: Sequence[Path | str],
     *,
     comspec: str | None = None,
-) -> tuple[tuple[str, ...], dict[str, str]] | None:
-    """Return ``(argv, extra_env)`` for Windows MXC, or ``None`` when unavailable."""
-    status, exe = _current_probe()
-    if not status.enabled or status.backend != "mxc":
-        return None
-    if not exe:
-        raise RuntimeError("MXC shell sandbox is marked enabled but has no executable")
+) -> tuple[tuple[str, ...], dict[str, str]]:
+    """Return ``(argv, extra_env)`` for Windows MXC; fail closed when unavailable."""
+    _status, exe = _require_enabled_backend(("mxc",))
     return _windows.wrap_mxc(
         exe,
         command,

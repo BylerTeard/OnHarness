@@ -141,17 +141,17 @@ def _probe_payload_error(stdout: str) -> str | None:
     """Inspect ``wxc-exec.exe --probe`` JSON stdout and return a block reason if any."""
     text = stdout.strip()
     if not text:
-        return None
+        return "wxc-exec.exe probe returned empty output"
     try:
         payload: Any = json.loads(text)
     except ValueError:
-        return None
+        return "wxc-exec.exe probe returned invalid JSON"
     if not isinstance(payload, dict):
-        return None
+        return "wxc-exec.exe probe returned non-object JSON"
     if payload.get("needsDaclAugmentation"):
         return "Windows host requires one-time MXC DACL setup"
     probes = payload.get("probes")
-    if isinstance(probes, dict) and probes.get("baseContainerApiPresent") is False:
+    if not isinstance(probes, dict) or probes.get("baseContainerApiPresent") is not True:
         return "Windows ProcessContainer API unavailable"
     return None
 
