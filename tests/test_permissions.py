@@ -668,6 +668,50 @@ def test_permissions_store_round_trip_and_preview(tmp_path: Path) -> None:
         validate_shell_pattern("deny", "   ")
 
 
+def test_permissions_file_with_bom_loads_and_keeps_unknown_keys_on_save(tmp_path: Path) -> None:
+    path = tmp_path / "permissions.json"
+    document = {"custom_key": "keep_me", "shell": {"deny": ["terraform destroy"], "confirm": []}}
+    path.write_text(json.dumps(document), encoding="utf-8-sig")
+
+    _exists, _is_default, raw, _defaults, warnings = read_permissions_shell(path)
+    assert warnings == ()
+    assert raw == {"deny": ("terraform destroy",), "confirm": ()}
+    preview = preview_shell_permissions(path, "terraform destroy")
+    assert preview["build"].result is ToolPermission.DENY
+
+    save_permissions_shell(path, {"deny": ["rm -rf /"], "confirm": []})
+    assert json.loads(path.read_text(encoding="utf-8")) == {
+        "custom_key": "keep_me",
+        "shell": {"deny": ["rm -rf /"], "confirm": []},
+    }
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b'{"custom_key": "keep_me", "shell": {"deny": ["sudo"]},}',
+        b'{"custom_key": "keep\xff", "shell": {"deny": ["sudo"]}}',
+        b'["keep_me"]',
+    ],
+    ids=["invalid-json", "invalid-utf8", "not-an-object"],
+)
+def test_save_permissions_refuses_to_replace_unparseable_file(
+    tmp_path: Path, content: bytes
+) -> None:
+    path = tmp_path / "permissions.json"
+    path.write_bytes(content)
+
+    with pytest.raises(ValueError, match="fix or delete it first"):
+        save_permissions_shell(path, {"deny": ["rm -rf /"], "confirm": []})
+    assert path.read_bytes() == content
+
+    # An explicit reset still replaces the file.
+    reset_permissions_shell(path)
+    _exists, is_default, _raw, _defaults, warnings = read_permissions_shell(path)
+    assert is_default is True
+    assert warnings == ()
+
+
 def test_archive_preserves_plan_and_build(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     ws.mkdir()

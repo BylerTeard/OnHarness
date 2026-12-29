@@ -59,7 +59,7 @@ def _parse_permissions_file(
     if not path.exists():
         return (), False
     try:
-        raw: object = json.loads(path.read_text(encoding="utf-8"))
+        raw: object = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError) as exc:
         if warnings is not None:
             warnings.append(f"permissions.json: could not load {path}: {exc}")
@@ -207,8 +207,17 @@ def save_permissions_shell(
     path: Path,
     shell_rules: Mapping[str, Sequence[str]],
 ) -> dict[str, tuple[str, ...]]:
-    """Validate and atomically write shell rules to ``permissions.json``."""
+    """Validate and atomically write shell rules to ``permissions.json``.
+
+    Raises ``ValueError`` instead of replacing an existing file that cannot be
+    parsed, because merging would treat it as empty and drop its contents.
+    """
     normalized = _normalize_shell_rules_mapping(shell_rules)
+    if path.exists() and _persistence.read_json_object(path) is None:
+        raise ValueError(
+            f"permissions.json: could not save over {path}: "
+            "it is not a readable JSON object; fix or delete it first"
+        )
     write_json(path, {"shell": normalized}, mode="merge", drop_keys=("_comment", "commands"))
     _invalidate_cache(path)
     return {key: tuple(values) for key, values in normalized.items()}
