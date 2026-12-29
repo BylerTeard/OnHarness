@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from pathlib import Path
 
@@ -625,3 +626,151 @@ async def test_stdio_server_connection_does_not_leak_ambient_secrets(
         assert "FLET_PLATFORM" not in sent_env2
     finally:
         await conn2.close()
+
+
+async def test_mcp_connection_cancel_and_timeout_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+    from contextlib import asynccontextmanager
+
+    from on_core._internal.actions import mcp as mcp_mod
+
+    started = asyncio.Event()
+    cleaned_up = asyncio.Event()
+
+    @asynccontextmanager
+    async def hanging_stdio_client(_params, errlog=None):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+            yield (object(), object())
+        finally:
+            cleaned_up.set()
+
+    monkeypatch.setattr(mcp_mod, "stdio_client", hanging_stdio_client)
+    monkeypatch.setattr(mcp_mod, "_CLOSE_GRACE_S", 5.0)
+
+    cfg = parse_mcp_server_spec(
+        {
+            "name": "hung",
+            "transport": "stdio",
+            "command": "npx",
+            "enabled": True,
+        }
+    )
+
+    # 1. Cancelling connect() cancels and awaits _owner_task (no orphan task/subprocess).
+    conn = mcp_mod._ServerConnection(cfg)
+    connect_task = asyncio.create_task(conn.connect())
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+    owner = conn._owner_task
+    assert owner is not None
+    connect_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await connect_task
+    assert owner.done()
+    assert cleaned_up.is_set()
+    assert conn._owner_task is None
+    assert conn.state == "error"
+
+    # 2. connect() timeout cancels hung _owner_task immediately without stalling _CLOSE_GRACE_S.
+    started.clear()
+    cleaned_up.clear()
+    fast_cfg = mcp_mod.McpServerInternal(
+        name="hung-fast",
+        transport="stdio",
+        command="npx",
+        enabled=True,
+        connect_timeout_s=1.0,
+    )
+    conn_timeout = mcp_mod._ServerConnection(fast_cfg)
+    # Bypass __post_init__ floor only for fast test execution.
+    object.__setattr__(fast_cfg, "connect_timeout_s", 0.05)
+    t0 = time.monotonic()
+    await conn_timeout.connect()
+    elapsed = time.monotonic() - t0
+    assert conn_timeout.state == "error"
+    assert "Timed out connecting" in conn_timeout.error
+    assert cleaned_up.is_set()
+    assert conn_timeout._owner_task is None
+    assert elapsed < 1.0, f"expected immediate cancel without 5s grace stall, took {elapsed:.2f}s"
+
+
+async def test_mcp_connection_close_propagates_cancellation_and_handles_grace_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import asynccontextmanager
+
+    from on_core._internal.actions import mcp as mcp_mod
+
+    teardown_started = asyncio.Event()
+    teardown_cancelled = asyncio.Event()
+
+    @asynccontextmanager
+    async def slow_close_stdio_client(_params, errlog=None):
+        try:
+            yield (object(), object())
+        finally:
+            teardown_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                teardown_cancelled.set()
+                raise
+
+    class FakeSession:
+        def __init__(self, _read, _write) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return False
+
+        async def initialize(self) -> None:
+            pass
+
+        async def list_tools(self, *, params=None):
+            return type("Resp", (), {"tools": [], "next_cursor": None})()
+
+    monkeypatch.setattr(mcp_mod, "stdio_client", slow_close_stdio_client)
+    monkeypatch.setattr(mcp_mod, "ClientSession", FakeSession)
+
+    cfg = parse_mcp_server_spec(
+        {
+            "name": "slow-close",
+            "transport": "stdio",
+            "command": "npx",
+            "enabled": True,
+        }
+    )
+
+    # 1. Cancelling close() cleans up _owner_task and re-raises CancelledError.
+    conn = mcp_mod._ServerConnection(cfg)
+    await conn.connect()
+    assert conn.state == "connected"
+    owner = conn._owner_task
+    assert owner is not None
+    close_task = asyncio.create_task(conn.close())
+    await asyncio.wait_for(teardown_started.wait(), timeout=1.0)
+    close_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await close_task
+    assert owner.done()
+    assert teardown_cancelled.is_set()
+    assert conn._session is None
+
+    # 2. Normal close() timing out on _CLOSE_GRACE_S cancels _owner_task and returns normally.
+    teardown_started.clear()
+    teardown_cancelled.clear()
+    monkeypatch.setattr(mcp_mod, "_CLOSE_GRACE_S", 0.05)
+    conn2 = mcp_mod._ServerConnection(cfg)
+    await conn2.connect()
+    owner2 = conn2._owner_task
+    assert owner2 is not None
+    await conn2.close()
+    assert owner2.done()
+    assert teardown_cancelled.is_set()
+    assert conn2._session is None

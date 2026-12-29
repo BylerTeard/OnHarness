@@ -479,6 +479,21 @@ def _build_stdio_env(
     return dict(merged.values())
 
 
+async def _cancel_task(task: asyncio.Task[None]) -> None:
+    """Cancel ``task`` and await teardown, re-raising if the caller was cancelled."""
+    if task.done():
+        return
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        current = asyncio.current_task()
+        if not task.cancelled() or (current is not None and current.cancelling() > 0):
+            raise
+    except Exception:  # noqa: BLE001 - teardown errors must not abort close()
+        pass
+
+
 class _ServerConnection:
     """Own one MCP SDK transport + ClientSession inside a dedicated asyncio task."""
 
@@ -526,6 +541,9 @@ class _ServerConnection:
             self.state = "error"
             self.error = f"Timed out connecting after {self.config.connect_timeout_s:g}s"
             await self.close()
+        except BaseException:
+            await self.close()
+            raise
 
     async def _run(self) -> None:
         errlog: IO[str] | None = None
@@ -659,14 +677,21 @@ class _ServerConnection:
             self._session = None
             return
         try:
-            await asyncio.wait_for(asyncio.shield(task), timeout=_CLOSE_GRACE_S)
-        except (TimeoutError, BaseException):
+            if self._ready.is_set():
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), timeout=_CLOSE_GRACE_S)
+                    return
+                except TimeoutError:
+                    pass
+            await _cancel_task(task)
+        except BaseException:
             if not task.done():
                 task.cancel()
                 try:
                     await task
-                except BaseException:  # noqa: BLE001 - cleanup must not raise
+                except BaseException:  # noqa: BLE001 - best-effort cleanup before re-raise
                     pass
+            raise
         finally:
             self._session = None
 
