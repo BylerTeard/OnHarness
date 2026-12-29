@@ -1038,3 +1038,58 @@ async def test_mcp_config_preserves_bom_top_level_keys_and_malformed_entries(
         assert set(doc_after_del["mcpServers"]) == {"good", "typo"}
     finally:
         await partial_mgr.close()
+
+
+def test_delete_skill_rejects_symlinked_and_bounds_oversized_skill_md(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from on_core._internal.state import skills as skills_mod
+
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir()
+
+    # 1. Symlinked SKILL.md pointing outside the skill directory is rejected.
+    outside = tmp_path / "outside.md"
+    outside.write_text(
+        "---\nname: demo\ndescription: SECRET OUTSIDE CONTENT\n---\n\nsecret\n",
+        encoding="utf-8",
+    )
+    sym_dir = skills_root / "demo"
+    sym_dir.mkdir()
+    try:
+        (sym_dir / "SKILL.md").symlink_to(outside)
+    except OSError:
+        sym_created = False
+    else:
+        sym_created = True
+    if sym_created:
+        with pytest.raises(ValueError, match="symlink"):
+            skills_mod.delete_skill("demo", directory=skills_root)
+        assert sym_dir.exists()
+        assert outside.exists()
+
+    # 2. Oversized regular SKILL.md skips metadata read (bounded) while still deleting dir.
+    monkeypatch.setattr(skills_mod, "SKILL_FILE_MAX_BYTES", 64)
+    huge_dir = skills_root / "huge"
+    huge_dir.mkdir()
+    (huge_dir / "SKILL.md").write_text(
+        "---\nname: huge\ndescription: too big\n---\n\n" + ("x" * 200),
+        encoding="utf-8",
+    )
+    removed_huge = skills_mod.delete_skill("huge", directory=skills_root)
+    assert removed_huge.name == "huge"
+    assert removed_huge.description == ""
+    assert not huge_dir.exists()
+
+    # 3. Valid regular SKILL.md within size limit returns description and deletes dir.
+    ok_dir = skills_root / "ok"
+    ok_dir.mkdir()
+    (ok_dir / "SKILL.md").write_text(
+        "---\nname: ok\ndescription: small\n---\n\nhi\n",
+        encoding="utf-8",
+    )
+    removed_ok = skills_mod.delete_skill("ok", directory=skills_root)
+    assert removed_ok.name == "ok"
+    assert removed_ok.description == "small"
+    assert not ok_dir.exists()

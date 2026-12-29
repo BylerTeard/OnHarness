@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import shutil
+import stat
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -663,6 +665,44 @@ def save_skill(
     return SkillInternal(name, description, scope)
 
 
+def _validated_skill_file(skill_dir: Path, resolved_skill_dir: Path) -> Path | None:
+    """Return resolved ``SKILL.md`` inside ``resolved_skill_dir``, or ``None`` if invalid.
+
+    Raises ``ValueError`` when ``SKILL.md`` itself is a symlink.
+    """
+    skill_file = skill_dir / SKILL_FILENAME
+    if skill_file.is_symlink():
+        raise ValueError("SKILL.md must not be a symlink")
+    try:
+        resolved_file = skill_file.resolve()
+    except OSError:
+        return None
+    if not resolved_file.is_relative_to(resolved_skill_dir) or not resolved_file.is_file():
+        return None
+    return resolved_file
+
+
+def _read_bounded_utf8(path: Path, max_bytes: int) -> str:
+    """Read a regular UTF-8 file up to ``max_bytes`` without following a leaf symlink."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{path.name} must be a regular file")
+        if st.st_size > max_bytes:
+            raise ValueError(f"{path.name} exceeds {max_bytes} bytes")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            data = handle.read(max_bytes + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(data) > max_bytes:
+        raise ValueError(f"{path.name} exceeds {max_bytes} bytes")
+    return data.decode("utf-8")
+
+
 def delete_skill(
     name: str,
     *,
@@ -685,12 +725,14 @@ def delete_skill(
         target.is_symlink()
         or not target.is_dir()
         or not resolved_target.is_relative_to(resolved_root)
-        or not (target / SKILL_FILENAME).is_file()
     ):
+        raise ValueError(f"unknown skill '{normalized_name}'")
+    resolved_skill_file = _validated_skill_file(target, resolved_target)
+    if resolved_skill_file is None:
         raise ValueError(f"unknown skill '{normalized_name}'")
     description = ""
     try:
-        text = (target / SKILL_FILENAME).read_text(encoding="utf-8")
+        text = _read_bounded_utf8(resolved_skill_file, SKILL_FILE_MAX_BYTES)
         fields, _body, _line = split_frontmatter(text)
         description = " ".join(fields.get("description", "").split())
     except (OSError, UnicodeError, ValueError):
