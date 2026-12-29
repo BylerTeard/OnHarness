@@ -1,7 +1,7 @@
-"""Bounded public-web fetch: URL safety, httpx transport, redirects, size caps.
+"""Bounded public-web fetch: URL safety, httpx2 transport, redirects, size caps.
 
 This module owns transport only; HTML -> Markdown lives in ``extract.py``.
-``httpx`` is imported here and nowhere else in the tool layer. The fetch is
+``httpx2`` is imported here and nowhere else in the tool layer. The fetch is
 best-effort SSRF protection (reject local/private targets, re-validate every
 redirect hop); it does not pin resolved IPs against DNS rebinding.
 """
@@ -15,7 +15,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from urllib.parse import SplitResult, urldefrag, urljoin, urlsplit
 
-import httpx
+import httpx2
 
 from ._extract import html_to_markdown
 
@@ -139,7 +139,7 @@ async def _assert_public_host(parts: SplitResult, resolver: Resolver) -> None:
             )
 
 
-async def _read_capped(response: httpx.Response) -> bytes:
+async def _read_capped(response: httpx2.Response) -> bytes:
     declared = response.headers.get("content-length")
     if declared is not None:
         try:
@@ -179,18 +179,18 @@ def _render(content_type: str, charset: str, data: bytes, url: str) -> str:
 
 
 async def _fetch(
-    url: str, *, transport: httpx.AsyncBaseTransport | None, resolver: Resolver
+    url: str, *, transport: httpx2.AsyncBaseTransport | None, resolver: Resolver
 ) -> FetchResult:
     current = urldefrag(url)[0]
     parts = _validate_url(current)
     await _assert_public_host(parts, resolver)
-    timeout = httpx.Timeout(
+    timeout = httpx2.Timeout(
         connect=CONNECT_TIMEOUT_SECONDS,
         read=READ_TIMEOUT_SECONDS,
         write=READ_TIMEOUT_SECONDS,
         pool=CONNECT_TIMEOUT_SECONDS,
     )
-    async with httpx.AsyncClient(
+    async with httpx2.AsyncClient(
         transport=transport,
         timeout=timeout,
         follow_redirects=False,
@@ -235,7 +235,7 @@ async def _fetch(
 async def fetch_page(
     url: str,
     *,
-    transport: httpx.AsyncBaseTransport | None = None,
+    transport: httpx2.AsyncBaseTransport | None = None,
     resolver: Resolver | None = None,
 ) -> FetchResult:
     """Fetch one public http(s) URL and render it to bounded text.
@@ -252,7 +252,7 @@ async def fetch_page(
         raise RuntimeError(
             f"web fetch timed out after {TOTAL_TIMEOUT_SECONDS:.0f}s: {url}"
         ) from exc
-    except httpx.TimeoutException as exc:
+    except httpx2.TimeoutException as exc:
         raise RuntimeError(f"web fetch timed out: {url}") from exc
-    except httpx.NetworkError as exc:
+    except httpx2.NetworkError as exc:
         raise RuntimeError(f"web fetch network error: {exc}") from exc

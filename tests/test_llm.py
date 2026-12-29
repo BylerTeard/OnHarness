@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-import httpx
+import httpx2
 import pytest
 from openai import APIConnectionError, APIStatusError, APITimeoutError
 
@@ -98,13 +98,13 @@ async def test_consume_stream_assembles_fragments_reasoning_tools_and_usage() ->
 
 
 def _status_error(status: int, headers: dict[str, str] | None = None) -> APIStatusError:
-    req = httpx.Request("POST", "https://example.com/v1/chat/completions")
-    resp = httpx.Response(status, headers=headers or {}, request=req)
+    req = httpx2.Request("POST", "https://example.com/v1/chat/completions")
+    resp = httpx2.Response(status, headers=headers or {}, request=req)
     return APIStatusError(f"HTTP {status}", response=resp, body=None)
 
 
 def test_transient_retry_classification_and_retry_after_headers() -> None:
-    req = httpx.Request("POST", "https://example.com/v1/chat/completions")
+    req = httpx2.Request("POST", "https://example.com/v1/chat/completions")
 
     r429_ms = _llm._transient_retry(_status_error(429, {"retry-after-ms": "250"}), 1)
     assert r429_ms is not None

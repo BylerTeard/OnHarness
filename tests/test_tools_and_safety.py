@@ -7,7 +7,7 @@ import os
 import sys
 from pathlib import Path
 
-import httpx
+import httpx2
 import pytest
 
 from on_core import Engine
@@ -282,33 +282,33 @@ async def test_web_fetch_revalidates_redirects_and_refuses_downgrade() -> None:
             return ["10.0.0.9"]
         return ["93.184.216.34"]
 
-    def handler_private(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(302, headers={"location": "https://internal.example/secret"})
+    def handler_private(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(302, headers={"location": "https://internal.example/secret"})
 
     with pytest.raises(ValueError, match="private/reserved"):
         await fetch_page(
             "https://public.example/start",
-            transport=httpx.MockTransport(handler_private),
+            transport=httpx2.MockTransport(handler_private),
             resolver=resolver,
         )
 
-    def handler_downgrade(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(302, headers={"location": "http://public.example/insecure"})
+    def handler_downgrade(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(302, headers={"location": "http://public.example/insecure"})
 
     with pytest.raises(ValueError, match="downgrade"):
         await fetch_page(
             "https://public.example/start",
-            transport=httpx.MockTransport(handler_downgrade),
+            transport=httpx2.MockTransport(handler_downgrade),
             resolver=resolver,
         )
 
-    def handler_loop(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(302, headers={"location": "https://public.example/loop"})
+    def handler_loop(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(302, headers={"location": "https://public.example/loop"})
 
     with pytest.raises(RuntimeError, match=f"more than {MAX_REDIRECTS}"):
         await fetch_page(
             "https://public.example/start",
-            transport=httpx.MockTransport(handler_loop),
+            transport=httpx2.MockTransport(handler_loop),
             resolver=resolver,
         )
 
@@ -327,7 +327,7 @@ async def test_web_fetch_renders_html_off_event_loop(
     closed_before_render: list[bool] = []
     closed_flags: dict[str, bool] = {}
 
-    class TrackedStream(httpx.AsyncByteStream):
+    class TrackedStream(httpx2.AsyncByteStream):
         def __init__(self, key: str, body: bytes) -> None:
             self._key = key
             self._body = body
@@ -349,16 +349,16 @@ async def test_web_fetch_renders_html_off_event_loop(
     async def resolver(_host: str, _port: int) -> list[str]:
         return ["93.184.216.34"]
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         key = str(request.url)
         closed_flags[key] = False
-        return httpx.Response(
+        return httpx2.Response(
             200,
             headers={"content-type": "text/html; charset=utf-8"},
             stream=TrackedStream(key, b"<html><body><p>hello</p></body></html>"),
         )
 
-    transport = httpx.MockTransport(handler)
+    transport = httpx2.MockTransport(handler)
     ticks = 0
     done = False
 
