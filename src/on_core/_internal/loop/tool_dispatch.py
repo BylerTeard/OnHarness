@@ -350,8 +350,17 @@ async def authorize_tool_call(
     if decision.result is ToolPermission.ALLOW:
         return None
 
-    # 4. CONFIRM: serialize confirmation prompts per session.
+    # 4. CONFIRM: serialize confirmation prompts per session and re-check policy
+    # after acquiring confirm_lock and after user approval so policy changes
+    # during either wait are respected.
     async with session.confirm_lock:
+        decision = _decide_current_permission(
+            session, tool, tool_args, approval_mode=approval_mode
+        )
+        if decision.result is ToolPermission.DENY:
+            return _format_deny(tool.name, decision)
+        if decision.result is ToolPermission.ALLOW:
+            return None
         try:
             user_choice = await bridge.confirm(
                 name,
@@ -363,6 +372,11 @@ async def authorize_tool_call(
         except Exception as exc:
             return f"Error: {type(exc).__name__}: {exc}"
         if user_choice is True or user_choice == "allow_once":
+            latest = _decide_current_permission(
+                session, tool, tool_args, approval_mode=approval_mode
+            )
+            if latest.result is ToolPermission.DENY:
+                return _format_deny(tool.name, latest)
             return None
         return "The user declined this tool call. Consider another approach or ask the user."
 

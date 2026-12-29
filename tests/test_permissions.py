@@ -799,3 +799,131 @@ def test_invalid_permissions_schema_falls_back_to_defaults(tmp_path: Path) -> No
     assert loaded_ok is True
     assert len(rules) == 1
     assert any("ignored empty rule" in w for w in warnings), warnings
+
+
+async def test_authorize_tool_call_rechecks_policy_after_lock_and_approval(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #124: policy changes during confirm_lock wait or approval must apply."""
+    from on_core._internal.loop import tool_dispatch
+    from on_core._internal.primitives.sandbox import SandboxStatus
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    sb_state = {"enabled": True}
+    monkeypatch.setattr(
+        tool_dispatch,
+        "sandbox_status",
+        lambda: SandboxStatus(
+            enabled=sb_state["enabled"],
+            backend="seatbelt" if sb_state["enabled"] else "none",
+            reason="" if sb_state["enabled"] else "sandbox disabled",
+        ),
+    )
+
+    class FakeSession:
+        def __init__(self) -> None:
+            self.workspace = ws.resolve()
+            self.web_search_enabled = False
+            self.confirm_lock = asyncio.Lock()
+            self.rules = compile_shell_rules({"confirm": ["echo check"]})
+
+        def shell_rules(self):
+            return self.rules
+
+    # 1. Policy tightens to DENY while call A is waiting on approval and call B
+    # is waiting on confirm_lock: both are denied and call B never prompts.
+    session = FakeSession()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    prompts: list[str] = []
+
+    async def confirm_wait(name, args, reason, stage, rule_id):
+        prompts.append(args["command"])
+        entered.set()
+        await release.wait()
+        return "allow_once"
+
+    bridge = make_session_bridge(on_confirm_request=confirm_wait)
+    call_a = asyncio.create_task(
+        authorize_tool_call(
+            SHELL_TOOL,
+            "shell",
+            {"command": "echo check"},
+            session=session,
+            bridge=bridge,
+            approval_mode=ApprovalMode.BUILD,
+        )
+    )
+    await entered.wait()
+    call_b = asyncio.create_task(
+        authorize_tool_call(
+            SHELL_TOOL,
+            "shell",
+            {"command": "echo check"},
+            session=session,
+            bridge=bridge,
+            approval_mode=ApprovalMode.BUILD,
+        )
+    )
+    await asyncio.sleep(0)
+    session.rules = compile_shell_rules({"deny": ["echo check"]})
+    release.set()
+
+    res_a, res_b = await asyncio.gather(call_a, call_b)
+    assert res_a is not None and "denied" in res_a
+    assert res_b is not None and "denied" in res_b
+    assert prompts == ["echo check"]
+
+    # 2. Policy relaxes to ALLOW while waiting on confirm_lock: skips prompt.
+    session.rules = compile_shell_rules({"confirm": ["echo check"]})
+    entered.clear()
+    release.clear()
+    prompts.clear()
+    call_a = asyncio.create_task(
+        authorize_tool_call(
+            SHELL_TOOL,
+            "shell",
+            {"command": "echo check"},
+            session=session,
+            bridge=bridge,
+            approval_mode=ApprovalMode.BUILD,
+        )
+    )
+    await entered.wait()
+    call_b = asyncio.create_task(
+        authorize_tool_call(
+            SHELL_TOOL,
+            "shell",
+            {"command": "echo check"},
+            session=session,
+            bridge=bridge,
+            approval_mode=ApprovalMode.BUILD,
+        )
+    )
+    await asyncio.sleep(0)
+    session.rules = ()
+    release.set()
+    assert await asyncio.gather(call_a, call_b) == [None, None]
+    assert prompts == ["echo check"]
+
+    # 3. Sandbox turning inactive during approval still denies after allow_once.
+    session.rules = compile_shell_rules({"confirm": ["echo check"]})
+    entered.clear()
+    release.clear()
+    call_c = asyncio.create_task(
+        authorize_tool_call(
+            SHELL_TOOL,
+            "shell",
+            {"command": "echo check"},
+            session=session,
+            bridge=bridge,
+            approval_mode=ApprovalMode.BUILD,
+        )
+    )
+    await entered.wait()
+    sb_state["enabled"] = False
+    release.set()
+    res_c = await call_c
+    assert res_c is not None and "sandbox disabled" in res_c
