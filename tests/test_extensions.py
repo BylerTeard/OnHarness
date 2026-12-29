@@ -96,6 +96,27 @@ async def test_memory_crud_dedup_project_isolation_and_subscribe(tmp_path: Path)
         unsub()
 
 
+def test_agent_memory_rejects_blank_session_before_writing(tmp_path: Path) -> None:
+    spec = {"content": "Use pytest fixtures", "scope": "user"}
+    with pytest.raises(ValueError, match="session_id"):
+        memory.create_agent(tmp_path, " \t\n", tmp_path, spec)
+    assert not list(tmp_path.glob("*.json"))
+
+    entry, created = memory.create_agent(tmp_path, "session-1", tmp_path, spec)
+    assert created
+    assert memory.entries(tmp_path) == (entry,)
+    assert memory.load_warnings(tmp_path) == ()
+
+
+@pytest.mark.parametrize("version", [1.0, True, "1"])
+def test_memory_record_requires_integer_schema_version(tmp_path: Path, version: object) -> None:
+    entry = memory.create_manual(tmp_path, {"content": "Use pytest fixtures"})
+    record = memory.encode_record(entry)
+    record["schema_version"] = version
+    with pytest.raises(ValueError, match="unsupported schema_version"):
+        memory.decode_record(record, filename_id=entry.id)
+
+
 def test_memory_search_normalizes_phrase_whitespace(tmp_path: Path) -> None:
     phrase = memory.create_manual(tmp_path, {"content": "react hooks guide"})
     pinned = memory.create_manual(tmp_path, {"content": "hooks in react", "pinned": True})

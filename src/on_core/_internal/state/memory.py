@@ -248,7 +248,11 @@ def decode_record(
 ) -> MemoryEntry:
     """Validate and rebuild one record loaded from ``<id>.json``."""
     version = raw.get("schema_version")
-    if isinstance(version, bool) or version != RECORD_SCHEMA_VERSION:
+    if (
+        isinstance(version, bool)
+        or not isinstance(version, int)
+        or version != RECORD_SCHEMA_VERSION
+    ):
         raise ValueError(
             f"unsupported schema_version {version!r}; expected {RECORD_SCHEMA_VERSION}"
         )
@@ -1074,7 +1078,7 @@ def create_agent(
     spec: Mapping[str, object],
 ) -> tuple[MemoryEntry, bool]:
     """Create an agent memory; exact duplicates return the existing entry."""
-    if not isinstance(session_id, str) or not session_id:
+    if not isinstance(session_id, str) or not session_id.strip():
         raise ValueError("session_id must be a non-empty string")
     user_dir = Path(directory)
     project_key = normalize_project(project)
