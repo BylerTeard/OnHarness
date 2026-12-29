@@ -108,10 +108,16 @@ def McpPanel(
     working, set_working = ft.use_state(False)
     status, set_status = ft.use_state(empty_status)
 
-    # Form values live in component state so any re-render (toggle, transport
-    # switch, validation error, save in flight) keeps the user's draft intact
-    # instead of resetting uncontrolled fields to their seed values.
-    draft, set_draft = ft.use_state({})
+    # Form values live in a ref (not use_state) so typing never triggers a
+    # component re-render (protecting IME composition and cursor position),
+    # while any real re-render (toggle, transport switch, validation error,
+    # save in flight) keeps the user's draft intact instead of resetting fields.
+    draft_init: dict[str, str] = {}
+    draft_ref = ft.use_ref(draft_init)
+    draft = draft_ref.current
+    if draft is None:
+        draft = {}
+        draft_ref.current = draft
 
     server_by_name = {str(item.name): item for item in servers}
 
@@ -119,8 +125,9 @@ def McpPanel(
         return str(int(timeout_s)) if timeout_s.is_integer() else str(timeout_s)
 
     def seed_draft(seed: Any | None) -> None:
+        draft.clear()
         if seed is None:
-            set_draft(
+            draft.update(
                 {
                     "name": "",
                     "timeout": timeout_text(_DEFAULT_TIMEOUT_S),
@@ -133,7 +140,7 @@ def McpPanel(
                 }
             )
             return
-        set_draft(
+        draft.update(
             {
                 "name": str(seed.name),
                 "timeout": timeout_text(float(seed.timeout_s)),
@@ -149,8 +156,7 @@ def McpPanel(
     def field_change(key: str) -> Callable[[object], None]:
         def on_change(event: object) -> None:
             control = getattr(event, "control", None)
-            value = str(getattr(control, "value", "") or "")
-            set_draft(lambda current: {**current, key: value})
+            draft[key] = str(getattr(control, "value", "") or "")
 
         return on_change
 

@@ -110,8 +110,11 @@ class _McpPanelHarness:
         field = self.fields()[name]
         field.value = value
         assert field.on_change is not None
+        before = len(self.page.session.scheduled)
         field.on_change(_Event(field))
-        self.render()
+        # Typing updates the draft ref in place without scheduling a re-render
+        # (so IME composition and cursor position are never disturbed).
+        assert len(self.page.session.scheduled) == before
 
     def click_transport(self, label: str) -> None:
         for control in _walk(self.form()):
