@@ -537,6 +537,115 @@ def test_build_connection_dialog_switches_provider_and_closes_once() -> None:
     assert closed_count == 1
 
 
+def test_build_connection_dialog_opens_non_default_preset_url_in_custom() -> None:
+    """Issue #47: preset tabs stay fixed to official URLs; custom URLs open in custom."""
+    from on_desktop.ui.connections import build_connection_dialog
+    from on_desktop.ui.theme import build_palette
+
+    saved: list[tuple[dict[str, object], str | None, bool]] = []
+    presets = (
+        views.ProviderPresetOutput(
+            provider="openai",
+            provider_label="OpenAI",
+            base_url="https://api.openai.com/v1",
+            model_hint="",
+        ),
+        views.ProviderPresetOutput(
+            provider="custom",
+            provider_label="Custom",
+            base_url="",
+            model_hint="",
+        ),
+    )
+    existing = views.ConnectionOutput(
+        name="Proxy OpenAI",
+        provider="openai",
+        provider_label="OpenAI",
+        base_url="https://proxy.example/v1",
+        has_api_key=True,
+        is_default=True,
+        default_model="gpt-4o",
+    )
+
+    dialog = build_connection_dialog(
+        build_palette("light"),
+        presets=presets,
+        existing=existing,
+        on_save=lambda conn, old_name, is_def: (
+            saved.append((conn, old_name, is_def)),
+            ("Saved", False),
+        )[1],
+        on_close=lambda: None,
+    )
+    col = dialog.content.content.controls  # type: ignore[attr-defined]
+    name_field = col[2].controls[1]
+    base_field = col[3].controls[1]
+    save_btn = col[7].controls[1].controls[1]
+    tabs = col[1].content.content.controls
+
+    # Non-default URL opens in editable Custom instead of locking under OpenAI.
+    assert base_field.value == "https://proxy.example/v1"
+    assert base_field.read_only is False
+
+    # Switching to OpenAI resets to the fixed official URL; back to Custom restores saved URL.
+    tabs[0].on_click(None)
+    assert base_field.value == "https://api.openai.com/v1"
+    assert base_field.read_only is True
+    tabs = col[1].content.content.controls
+    tabs[1].on_click(None)
+    assert base_field.value == "https://proxy.example/v1"
+    assert base_field.read_only is False
+
+    # Saving preserves the stored endpoint under provider="custom".
+    name_field.value = "Proxy Renamed"
+    save_btn.on_click(None)
+    assert saved == [
+        (
+            {
+                "name": "Proxy Renamed",
+                "provider": "custom",
+                "base_url": "https://proxy.example/v1",
+                "api_key": "",
+            },
+            "Proxy OpenAI",
+            True,
+        )
+    ]
+
+    # Normal preset connection with the official default URL stays on the preset tab.
+    standard_saved: list[dict[str, object]] = []
+    standard = views.ConnectionOutput(
+        name="Official OpenAI",
+        provider="openai",
+        provider_label="OpenAI",
+        base_url="https://api.openai.com/v1",
+        has_api_key=True,
+        is_default=False,
+        default_model="gpt-4o",
+    )
+    std_dialog = build_connection_dialog(
+        build_palette("light"),
+        presets=presets,
+        existing=standard,
+        on_save=lambda conn, _old, _def: (standard_saved.append(conn), ("Saved", False))[1],
+        on_close=lambda: None,
+    )
+    std_col = std_dialog.content.content.controls  # type: ignore[attr-defined]
+    std_base = std_col[3].controls[1]
+    std_save = std_col[7].controls[1].controls[1]
+    assert std_base.value == "https://api.openai.com/v1"
+    assert std_base.read_only is True
+    std_save.on_click(None)
+    assert standard_saved == [
+        {
+            "name": "Official OpenAI",
+            "provider": "openai",
+            "base_url": "https://api.openai.com/v1",
+            "api_key": "",
+        }
+    ]
+
+
 async def test_delete_session_lands_on_blank_draft_and_ignores_draft(tmp_path: Path) -> None:
     """Deleting a real active session opens a blank draft instead of jumping."""
     ws = tmp_path / "ws"

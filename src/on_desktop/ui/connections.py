@@ -72,6 +72,7 @@ def build_connection_dialog(
     existing_has_key = bool(existing.has_api_key) if is_edit else False
     is_current_default = bool(existing.is_default) if is_edit else False
 
+    existing_base = str(existing.base_url).strip() if is_edit else ""
     start_provider = (
         str(existing.provider or "custom")
         if is_edit
@@ -79,11 +80,22 @@ def build_connection_dialog(
     )
     if start_provider not in preset_by_provider:
         start_provider = "custom" if "custom" in preset_by_provider else first_provider
+    # Preset providers are strictly fixed to their default URLs; if an existing
+    # connection stores a non-default URL, open it in editable "custom" so the
+    # saved endpoint is never silently overwritten or hidden under a preset tab.
+    if (
+        is_edit
+        and start_provider != "custom"
+        and "custom" in preset_by_provider
+        and existing_base
+        and existing_base.rstrip("/") != _preset_base(start_provider).rstrip("/")
+    ):
+        start_provider = "custom"
 
     start_base = (
-        _preset_base(start_provider)
-        if start_provider != "custom"
-        else (str(existing.base_url) if is_edit else "")
+        existing_base
+        if (is_edit and start_provider == "custom")
+        else _preset_base(start_provider)
     )
 
     state: dict[str, Any] = {
@@ -226,7 +238,11 @@ def build_connection_dialog(
         state["provider"] = pid
         state["error"] = ""
         error_text.visible = False
-        base_field.value = _preset_base(pid)
+        base_field.value = (
+            existing_base
+            if (is_edit and pid == "custom" and existing_base)
+            else _preset_base(pid)
+        )
         _sync_provider()
         _safe_update()
 
