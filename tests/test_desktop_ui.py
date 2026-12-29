@@ -1,0 +1,299 @@
+"""Headless regression tests for desktop Flet components."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+from typing import Any
+
+import pytest
+
+pytest.importorskip("flet")
+
+import flet as ft  # noqa: E402
+from flet.components.component import Renderer  # noqa: E402
+from flet.controls.context import _context_page  # noqa: E402
+
+from on_core import views  # noqa: E402
+
+
+class _FakeSession:
+    def __init__(self) -> None:
+        self.scheduled: list[object] = []
+
+    def schedule_update(self, control: object) -> None:
+        self.scheduled.append(control)
+
+    def patch_control(self, **_kwargs: object) -> None:
+        pass
+
+
+class _FakePage:
+    def __init__(self) -> None:
+        self.session = _FakeSession()
+
+
+@dataclass
+class _Event:
+    control: object
+
+
+def _walk(control: object) -> list[object]:
+    found: list[object] = []
+    stack: list[object] = [control]
+    while stack:
+        current = stack.pop()
+        if current is None:
+            continue
+        found.append(current)
+        content = getattr(current, "content", None)
+        if content is not None and not isinstance(content, str):
+            stack.append(content)
+        controls = getattr(current, "controls", None)
+        if isinstance(controls, (list, tuple)):
+            stack.extend(controls)
+    return found
+
+
+def _texts(root: object) -> list[str]:
+    return [
+        control.value
+        for control in _walk(root)
+        if isinstance(control, ft.Text) and isinstance(control.value, str)
+    ]
+
+
+class _McpPanelHarness:
+    """Render ``McpPanel`` headlessly and replay state-driven re-renders."""
+
+    def __init__(self, **panel_kwargs: Any) -> None:
+        from on_desktop.ui.mcp import McpPanel
+        from on_desktop.ui.theme import build_palette
+
+        self.page = _FakePage()
+        self.component = Renderer(None).render(
+            McpPanel, build_palette("light"), **panel_kwargs
+        )
+        self.component._state.mounted = True
+        self._token = _context_page.set(self.page)
+        self.body = self.render()
+
+    def __enter__(self) -> _McpPanelHarness:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        _context_page.reset(self._token)
+
+    def render(self) -> object:
+        self.component._state.hook_cursor = 0
+        self.body = Renderer(self.component).render(
+            self.component.fn, *self.component.args, **self.component.kwargs
+        )
+        return self.body
+
+    def form(self) -> object | None:
+        for control in _walk(self.body):
+            if isinstance(control, ft.Container) and str(
+                getattr(control, "key", "") or ""
+            ).startswith("mcp-form-"):
+                return control
+        return None
+
+    def fields(self) -> dict[str, ft.TextField]:
+        return {
+            str(control.data): control
+            for control in _walk(self.form())
+            if isinstance(control, ft.TextField)
+        }
+
+    def type_text(self, name: str, value: str) -> None:
+        field = self.fields()[name]
+        field.value = value
+        assert field.on_change is not None
+        field.on_change(_Event(field))
+        self.render()
+
+    def click_transport(self, label: str) -> None:
+        for control in _walk(self.form()):
+            if not isinstance(control, ft.Container) or control.on_click is None:
+                continue
+            if label in _texts(control):
+                control.on_click(None)
+                self.render()
+                return
+        raise AssertionError(f"transport tab {label!r} not found")
+
+    def form_switch(self) -> ft.Switch:
+        for control in _walk(self.form()):
+            if isinstance(control, ft.Switch):
+                return control
+        raise AssertionError("form switch not found")
+
+    def toggle_enabled(self) -> None:
+        switch = self.form_switch()
+        switch.value = not bool(switch.value)
+        assert switch.on_change is not None
+        switch.on_change(_Event(switch))
+        self.render()
+
+    def button(self, label: str) -> Any:
+        for control in _walk(self.body):
+            if isinstance(control, ft.Container) and control.data == label:
+                return control
+        raise AssertionError(f"button {label!r} not found")
+
+
+async def test_mcp_form_keeps_drafts_and_saves_them() -> None:
+    saved: list[tuple[dict[str, object], str | None]] = []
+    release = asyncio.Event()
+
+    async def on_save(
+        updated: dict[str, object], existing_name: str | None
+    ) -> tuple[str, bool]:
+        saved.append((updated, existing_name))
+        await release.wait()
+        return ("Saved and connected", False)
+
+    with _McpPanelHarness(on_save_server=on_save) as harness:
+        assert harness.form() is None
+        harness.button("Add server").on_click(None)
+        harness.render()
+        fields = harness.fields()
+        assert set(fields) == {"name", "timeout", "command", "cwd", "args", "env"}
+        assert fields["timeout"].value == "60"
+
+        harness.type_text("name", "filesystem")
+        harness.type_text("command", "npx")
+        harness.type_text("args", "-y\nserver")
+
+        harness.click_transport("HTTP")
+        fields = harness.fields()
+        assert set(fields) == {"name", "timeout", "url", "headers"}
+        assert fields["name"].value == "filesystem"
+        harness.type_text("url", "https://example.com/mcp")
+        harness.type_text("headers", "Authorization: Bearer x")
+
+        harness.click_transport("Stdio")
+        fields = harness.fields()
+        assert fields["name"].value == "filesystem"
+        assert fields["command"].value == "npx"
+        assert fields["args"].value == "-y\nserver"
+
+        # Toggling Enabled must not wipe any input back to its seed value.
+        harness.toggle_enabled()
+        assert harness.form_switch().value is True
+        fields = harness.fields()
+        assert fields["name"].value == "filesystem"
+        assert fields["command"].value == "npx"
+        assert fields["args"].value == "-y\nserver"
+
+        # Validation failures also re-render the form.
+        harness.type_text("timeout", "not-a-number")
+        await harness.button("Save").on_click(None)
+        harness.render()
+        fields = harness.fields()
+        assert fields["name"].value == "filesystem"
+        assert fields["timeout"].value == "not-a-number"
+        assert any("Timeout must be a number" in text for text in _texts(harness.body))
+        harness.type_text("timeout", "45")
+
+        harness.click_transport("HTTP")
+        fields = harness.fields()
+        assert fields["name"].value == "filesystem"
+        assert fields["url"].value == "https://example.com/mcp"
+        assert fields["headers"].value == "Authorization: Bearer x"
+
+        # While save is in flight the draft stays visible and the toggle locks.
+        task = asyncio.create_task(harness.button("Save").on_click(None))
+        await asyncio.sleep(0)
+        harness.render()
+        assert harness.form_switch().disabled is True
+        fields = harness.fields()
+        assert fields["name"].value == "filesystem"
+        assert fields["url"].value == "https://example.com/mcp"
+        assert fields["headers"].value == "Authorization: Bearer x"
+
+        release.set()
+        await task
+        harness.render()
+        assert saved == [
+            (
+                {
+                    "name": "filesystem",
+                    "transport": "streamable_http",
+                    "url": "https://example.com/mcp",
+                    "headers": (("Authorization", "Bearer x"),),
+                    "enabled": True,
+                    "timeout_s": 45.0,
+                },
+                None,
+            )
+        ]
+        assert harness.form() is None
+
+
+async def test_mcp_edit_form_keeps_and_saves_edits() -> None:
+    saved: list[tuple[dict[str, object], str | None]] = []
+
+    async def on_save(
+        updated: dict[str, object], existing_name: str | None
+    ) -> tuple[str, bool]:
+        saved.append((updated, existing_name))
+        return ("Saved and connected", False)
+
+    server = views.McpServerOutput(
+        name="filesystem",
+        transport="stdio",
+        command="npx",
+        args=("-y", "server"),
+        env=(("A", "1"),),
+        cwd="/tmp",
+        url="",
+        headers=(),
+        enabled=False,
+        timeout_s=45.0,
+        state="disabled",
+        tools=(),
+        error="",
+    )
+    with _McpPanelHarness(servers=(server,), on_save_server=on_save) as harness:
+        edit = next(
+            control
+            for control in _walk(harness.body)
+            if isinstance(control, ft.IconButton) and control.tooltip == "Edit"
+        )
+        edit.on_click(None)
+        harness.render()
+        fields = harness.fields()
+        assert fields["name"].value == "filesystem"
+        assert fields["args"].value == "-y\nserver"
+        assert fields["env"].value == "A=1"
+        assert fields["timeout"].value == "45"
+
+        harness.type_text("name", "filesystem-2")
+        harness.type_text("command", "uvx")
+        harness.type_text("env", "A=2\nB=3")
+        harness.toggle_enabled()
+        fields = harness.fields()
+        assert fields["name"].value == "filesystem-2"
+        assert fields["command"].value == "uvx"
+        assert fields["env"].value == "A=2\nB=3"
+
+        await harness.button("Save").on_click(None)
+        harness.render()
+        assert saved == [
+            (
+                {
+                    "name": "filesystem-2",
+                    "transport": "stdio",
+                    "command": "uvx",
+                    "args": ("-y", "server"),
+                    "cwd": "/tmp",
+                    "env": (("A", "2"), ("B", "3")),
+                    "enabled": True,
+                    "timeout_s": 45.0,
+                },
+                "filesystem",
+            )
+        ]
+        assert harness.form() is None
